@@ -3,14 +3,13 @@ use std::mem::{size_of, transmute};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::Foundation::{
-    ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS,
+    ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, FreeLibrary,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
     DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
     IP_ADAPTER_DNS_SERVER_ADDRESS_XP, SetInterfaceDnsSettings,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -25,11 +24,12 @@ use windows_sys::core::GUID;
 use super::Adapter;
 
 pub fn list_adapters() -> Result<Vec<Adapter>, String> {
-    let mut storage = vec![0_u8; 16 * 1024];
+    // 使用 u64 缓冲区保证 8 字节对齐，满足 IP_ADAPTER_ADDRESSES_LH 的对齐要求。
+    let mut storage = vec![0_u64; (16 * 1024) / size_of::<u64>()];
     let first = loop {
-        let mut required_size = u32::try_from(storage.len())
+        let mut required_size = u32::try_from(storage.len() * size_of::<u64>())
             .map_err(|_| "Windows 返回了无效的网卡缓冲区大小。".to_owned())?;
-        // 安全性：该缓冲区可写且由分配器正确对齐；Windows 写入链式网卡记录期间缓冲区保持有效。
+        // 安全性：storage 满足 8 字节对齐且可写；Windows 写入链式网卡记录期间保持有效。
         let result = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC),
@@ -46,16 +46,19 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
         if result != ERROR_BUFFER_OVERFLOW {
             return Err(format!("无法读取网络适配器，错误代码：{result}。"));
         }
-        storage.resize(required_size as usize, 0);
+        storage.resize((required_size as usize).div_ceil(size_of::<u64>()), 0);
     };
 
     let mut adapters = Vec::new();
     let mut current = first;
-    // 安全性：current 指向 GetAdaptersAddresses 成功返回的缓冲区；链式记录及其指针在循环结束前有效。
+    // 安全性：current 指向 GetAdaptersAddresses 成功返回的 8 字节对齐缓冲区；循环结束前保持有效。
     unsafe {
         while !current.is_null() {
             let record = &*current;
-            if record.OperStatus == IfOperStatusUp && record.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+            if record.OperStatus == IfOperStatusUp
+                && record.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+                && record.IfType != IF_TYPE_TUNNEL
+            {
                 let name = wide_to_string(record.FriendlyName);
                 if !name.is_empty() {
                     let mut guid = GUID::default();
@@ -141,8 +144,8 @@ pub fn use_dhcp(adapters: &[Adapter]) -> Result<usize, String> {
 
         match apply_family(interface, &[], false) {
             Ok(()) => {
-                // 部分适配器可能未启用 IPv6，忽略未找到错误。
-                let _ = apply_family_ignore_missing(interface, &[], true);
+                // 部分适配器未启用 IPv6，忽略 IPv6 重置失败。
+                let _ = set_family_raw(interface, &[], true);
                 updated += 1;
             }
             Err(error) => {
@@ -222,20 +225,8 @@ fn apply_family(interface: GUID, servers: &[String], ipv6: bool) -> Result<(), S
     let result = set_family_raw(interface, servers, ipv6);
     if result == ERROR_SUCCESS {
         Ok(())
-    } else {
-        let family = if ipv6 { "IPv6" } else { "IPv4" };
-        Err(format!("无法修改 {family} DNS（错误代码：{result}）。"))
-    }
-}
-
-fn apply_family_ignore_missing(
-    interface: GUID,
-    servers: &[String],
-    ipv6: bool,
-) -> Result<(), String> {
-    let result = set_family_raw(interface, servers, ipv6);
-    if result == ERROR_SUCCESS || result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND {
-        Ok(())
+    } else if result == ERROR_ACCESS_DENIED {
+        Err("权限不足，请以管理员身份运行 DNS Jumper。".to_owned())
     } else {
         let family = if ipv6 { "IPv6" } else { "IPv4" };
         Err(format!("无法修改 {family} DNS（错误代码：{result}）。"))
@@ -262,11 +253,17 @@ fn set_family_raw(interface: GUID, servers: &[String], ipv6: bool) -> u32 {
 }
 
 fn join_family(servers: &[IpAddr], ipv4: bool) -> Vec<String> {
-    servers
+    let mut result = Vec::new();
+    for address in servers
         .iter()
         .filter(|address| address.is_ipv4() == ipv4)
         .map(ToString::to_string)
-        .collect()
+    {
+        if !result.contains(&address) {
+            result.push(address);
+        }
+    }
+    result
 }
 
 unsafe fn read_dns_servers(

@@ -22,7 +22,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
     let mut storage = vec![0_u8; 16 * 1024];
     let first = loop {
         let mut required_size = u32::try_from(storage.len())
-            .map_err(|_| "Windows returned an invalid adapter buffer size".to_owned())?;
+            .map_err(|_| "Windows 返回了无效的网卡缓冲区大小。".to_owned())?;
         // 安全性：该缓冲区可写且由分配器正确对齐；Windows 写入链式网卡记录期间缓冲区保持有效。
         let result = unsafe {
             GetAdaptersAddresses(
@@ -38,9 +38,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
             break storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         }
         if result != ERROR_BUFFER_OVERFLOW {
-            return Err(format!(
-                "Windows could not enumerate network adapters (error {result})"
-            ));
+            return Err(format!("无法读取网络适配器，Windows 错误代码：{result}。"));
         }
         storage.resize(required_size as usize, 0);
     };
@@ -77,11 +75,10 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
 
 pub fn set_dns(adapter: &Adapter, servers: &[IpAddr]) -> Result<(), String> {
     if servers.is_empty() {
-        return Err("Choose at least one DNS server".to_owned());
+        return Err("请至少选择一个 DNS 服务器。".to_owned());
     }
 
-    let interface = parse_guid(&adapter.id)
-        .ok_or_else(|| "The selected network adapter identifier is invalid".to_owned())?;
+    let interface = parse_guid(&adapter.id).ok_or_else(|| "所选网络适配器标识无效。".to_owned())?;
     let ipv4 = join_family(servers, true);
     let ipv6 = join_family(servers, false);
 
@@ -91,8 +88,7 @@ pub fn set_dns(adapter: &Adapter, servers: &[IpAddr]) -> Result<(), String> {
 }
 
 pub fn use_dhcp(adapter: &Adapter) -> Result<(), String> {
-    let interface = parse_guid(&adapter.id)
-        .ok_or_else(|| "The selected network adapter identifier is invalid".to_owned())?;
+    let interface = parse_guid(&adapter.id).ok_or_else(|| "所选网络适配器标识无效。".to_owned())?;
     apply_family(interface, &[], false)?;
     apply_family(interface, &[], true)?;
     Ok(())
@@ -122,7 +118,7 @@ fn apply_family(interface: GUID, servers: &[String], ipv6: bool) -> Result<(), S
     } else {
         let family = if ipv6 { "IPv6" } else { "IPv4" };
         Err(format!(
-            "Windows could not update {family} DNS (error {result})"
+            "无法修改 {family} DNS，Windows 错误代码：{result}。"
         ))
     }
 }
@@ -149,7 +145,7 @@ unsafe fn read_dns_servers(mut current: *mut IP_ADAPTER_DNS_SERVER_ADDRESS_XP) -
         current = record.Next;
     }
     if servers.is_empty() {
-        "Managed by Windows".to_owned()
+        "由 Windows 管理".to_owned()
     } else {
         servers.join("  ·  ")
     }

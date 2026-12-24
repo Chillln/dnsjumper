@@ -22,14 +22,14 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) DNS Jumper contributors"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\dnsjumper.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch DNS Jumper"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 DNS Jumper"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "DNS Jumper" SEC_MAIN
   SetShellVarContext all
@@ -38,7 +38,7 @@ Section "DNS Jumper" SEC_MAIN
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateDirectory "$SMPROGRAMS\DNS Jumper"
   CreateShortcut "$SMPROGRAMS\DNS Jumper\DNS Jumper.lnk" "$INSTDIR\dnsjumper.exe"
-  CreateShortcut "$SMPROGRAMS\DNS Jumper\Uninstall DNS Jumper.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\DNS Jumper\卸载 DNS Jumper.lnk" "$INSTDIR\uninstall.exe"
   CreateShortcut "$DESKTOP\DNS Jumper.lnk" "$INSTDIR\dnsjumper.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNS Jumper" "DisplayName" "DNS Jumper"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNS Jumper" "DisplayVersion" "${APP_VERSION}"
@@ -49,11 +49,11 @@ Section "DNS Jumper" SEC_MAIN
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNS Jumper" "NoRepair" 1
 SectionEnd
 
-Section "Uninstall"
+Section "卸载 DNS Jumper"
   SetShellVarContext all
   Delete "$DESKTOP\DNS Jumper.lnk"
   Delete "$SMPROGRAMS\DNS Jumper\DNS Jumper.lnk"
-  Delete "$SMPROGRAMS\DNS Jumper\Uninstall DNS Jumper.lnk"
+  Delete "$SMPROGRAMS\DNS Jumper\卸载 DNS Jumper.lnk"
   RMDir "$SMPROGRAMS\DNS Jumper"
   Delete "$INSTDIR\dnsjumper.exe"
   Delete "$INSTDIR\uninstall.exe"

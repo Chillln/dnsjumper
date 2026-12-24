@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct ProbeResult {
     pub message: String,
+    pub fastest_server: Option<IpAddr>,
 }
 
 pub fn probe_servers(servers: &[IpAddr]) -> ProbeResult {
     if servers.is_empty() {
         return ProbeResult {
-            message: "No DNS addresses to test".to_owned(),
+            message: "没有可测试的 DNS 地址。".to_owned(),
+            fastest_server: None,
         };
     }
 
@@ -17,7 +19,7 @@ pub fn probe_servers(servers: &[IpAddr]) -> ProbeResult {
         let workers: Vec<_> = servers
             .iter()
             .copied()
-            .map(|server| scope.spawn(move || probe_one(server)))
+            .map(|server| scope.spawn(move || probe_one(server).map(|elapsed| (server, elapsed))))
             .collect();
 
         workers
@@ -26,12 +28,14 @@ pub fn probe_servers(servers: &[IpAddr]) -> ProbeResult {
             .collect::<Vec<_>>()
     });
 
-    match results.iter().min().copied() {
-        Some(fastest_ms) => ProbeResult {
-            message: format!("Fastest response: {fastest_ms} ms"),
+    match results.iter().min_by_key(|(_, elapsed)| elapsed).copied() {
+        Some((server, fastest_ms)) => ProbeResult {
+            message: format!("最快响应：{fastest_ms} 毫秒"),
+            fastest_server: Some(server),
         },
         None => ProbeResult {
-            message: "No DNS server replied".to_owned(),
+            message: "DNS 服务器没有响应。".to_owned(),
+            fastest_server: None,
         },
     }
 }

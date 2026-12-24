@@ -1,12 +1,13 @@
 # DNS Jumper
 
-DNS Jumper 是一款面向 Windows 的原生 Rust 桌面 DNS 管理工具。它使用 Iced 原生窗口与软件渲染器，不依赖 WebView 或 JavaScript 运行时。
+DNS Jumper 是一款面向 Windows 的原生 Rust 桌面 DNS 管理工具，界面使用简体中文并采用紧凑表单布局。它使用 Iced 原生窗口与软件渲染器，不依赖 WebView 或 JavaScript 运行时。
 
 ## 功能
 
 - 枚举当前启用的网络适配器并显示系统正在使用的 DNS 地址。
 - 一键切换 Cloudflare、Google DNS、Quad9 与 AdGuard DNS。
 - 对 IPv4 和 IPv6 DNS 地址分别执行 UDP DNS 查询并比较响应时间。
+- 对全部预设并行测速，并自动选用响应最快的 DNS 服务。
 - 输入自定义 IPv4 或 IPv6 DNS 地址。
 - 将 DNS 恢复为 Windows 自动获取设置。
 - 通过 Windows 原生网络 API 修改 DNS，不调用 PowerShell 或 `netsh`。

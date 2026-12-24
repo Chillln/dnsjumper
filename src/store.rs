@@ -1,13 +1,16 @@
-//! DNS 列表持久化（每行 `名称<TAB>DNS1<TAB>DNS2`）。
+//! DNS 列表持久化：`dnsjumper.ini`（INI 格式，方便记事本直接查看和编辑）。
 //!
-//! 绿色免安装版优先将 `dns.txt` 保存在程序同目录；
-//! 若为安装版（位于 Program Files 或同目录存在 `uninstall.exe`）或程序目录不可写，则自动回退到 `%APPDATA%\DNSJumper\dns.txt`。
+//! 绿色免安装版默认将 `dnsjumper.ini` 保存在程序同目录；
+//! 若为安装版（位于 Program Files 或同目录存在 `uninstall.exe`）或程序目录不可写，
+//! 则自动回退到 `%APPDATA%\DNSJumper\dnsjumper.ini`。
 
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::dns::{Entry, defaults};
+
+const INI_NAME: &str = "dnsjumper.ini";
 
 fn exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -16,7 +19,7 @@ fn exe_dir() -> Option<PathBuf> {
 
 fn appdata_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(base).join("DNSJumper").join("dns.txt"))
+    Some(PathBuf::from(base).join("DNSJumper").join(INI_NAME))
 }
 
 fn is_installed_dir(dir: &Path) -> bool {
@@ -38,7 +41,7 @@ fn is_installed_dir(dir: &Path) -> bool {
 fn config_path() -> Option<PathBuf> {
     let appdata = appdata_path();
     if let Some(dir) = exe_dir() {
-        let local = dir.join("dns.txt");
+        let local = dir.join(INI_NAME);
         if local.exists() || dir.join("portable").exists() {
             return Some(local);
         }
@@ -53,33 +56,72 @@ fn config_path() -> Option<PathBuf> {
     appdata
 }
 
-fn parse_entries(text: &str) -> Vec<Entry> {
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            let name = parts.next()?.trim();
-            let dns1 = parts.next()?.trim();
-            let dns2 = parts.next().unwrap_or("").trim();
-            if name.is_empty() || dns1.parse::<IpAddr>().is_err() {
-                return None;
-            }
-            if !dns2.is_empty() && dns2.parse::<IpAddr>().is_err() {
-                return None;
-            }
-            Some(Entry {
-                name: name.to_owned(),
-                dns1: dns1.to_owned(),
-                dns2: dns2.to_owned(),
-            })
-        })
-        .collect()
+fn parse_ini(text: &str) -> Vec<Entry> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut in_dns_section = true;
+    let mut entries = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = section.trim();
+            in_dns_section = section.eq_ignore_ascii_case("DNS")
+                || section.eq_ignore_ascii_case("DnsList")
+                || section.eq_ignore_ascii_case("IPv6");
+            continue;
+        }
+        if !in_dns_section {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut addrs = value
+            .split([',', ';', ' ', '\t'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        let Some(dns1) = addrs.next() else {
+            continue;
+        };
+        let dns2 = addrs.next().unwrap_or("");
+        if dns1.parse::<IpAddr>().is_err() || (!dns2.is_empty() && dns2.parse::<IpAddr>().is_err())
+        {
+            continue;
+        }
+        entries.push(Entry {
+            name: name.to_owned(),
+            dns1: dns1.to_owned(),
+            dns2: dns2.to_owned(),
+        });
+    }
+
+    entries
 }
 
-fn format_entries(entries: &[Entry]) -> String {
-    entries
-        .iter()
-        .map(|entry| format!("{}\t{}\t{}\n", entry.name, entry.dns1, entry.dns2))
-        .collect()
+fn format_ini(entries: &[Entry]) -> String {
+    let mut out =
+        String::from("; DNS Jumper 配置文件（格式：名称 = 首选 DNS, 备用 DNS）\r\n[DNS]\r\n");
+    for entry in entries {
+        let name = entry.name.replace(['=', '\t', '\r', '\n'], " ");
+        if entry.dns2.is_empty() {
+            out.push_str(&format!("{} = {}\r\n", name.trim(), entry.dns1));
+        } else {
+            out.push_str(&format!(
+                "{} = {}, {}\r\n",
+                name.trim(),
+                entry.dns1,
+                entry.dns2
+            ));
+        }
+    }
+    out
 }
 
 pub fn load() -> Vec<Entry> {
@@ -89,7 +131,7 @@ pub fn load() -> Vec<Entry> {
     let Ok(text) = fs::read_to_string(path) else {
         return defaults();
     };
-    let entries = parse_entries(&text);
+    let entries = parse_ini(&text);
     if entries.is_empty() {
         defaults()
     } else {
@@ -98,7 +140,7 @@ pub fn load() -> Vec<Entry> {
 }
 
 pub fn save(entries: &[Entry]) -> Result<(), String> {
-    let text = format_entries(entries);
+    let text = format_ini(entries);
     let primary = config_path().ok_or_else(|| "无法确定配置目录。".to_owned())?;
     match write_file(&primary, &text) {
         Ok(()) => Ok(()),
@@ -123,11 +165,11 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_entries, parse_entries};
+    use super::{format_ini, parse_ini};
     use crate::dns::Entry;
 
     #[test]
-    fn roundtrip_and_skip_corrupt_lines() {
+    fn ini_roundtrip_comments_and_sections() {
         let valid = vec![
             Entry {
                 name: "Cloudflare".to_owned(),
@@ -140,11 +182,12 @@ mod tests {
                 dns2: String::new(),
             },
         ];
-        let mut raw = format_entries(&valid);
-        raw.push_str("坏条目\tnot-an-ip\t\n");
-        raw.push_str("坏备用\t8.8.8.8\tinvalid\n");
-        raw.push_str("\t8.8.8.8\t\n");
+        let mut raw = format!("\u{feff}{}", format_ini(&valid));
+        raw.push_str("# 注释行\r\n");
+        raw.push_str("坏条目 = not-an-ip\r\n");
+        raw.push_str("坏备用 = 8.8.8.8, invalid\r\n");
+        raw.push_str("[Other]\r\nIgnored = 9.9.9.9\r\n");
 
-        assert_eq!(parse_entries(&raw), valid);
+        assert_eq!(parse_ini(&raw), valid);
     }
 }

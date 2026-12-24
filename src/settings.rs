@@ -318,7 +318,9 @@ fn load_row_into_edits() {
 fn read_form() -> Result<Entry, String> {
     let state = state().ok_or_else(|| "窗口未就绪。".to_owned())?;
     let entry = Entry {
-        name: get_text(state.name).trim().replace(['\t', '\r', '\n'], " "),
+        name: get_text(state.name)
+            .trim()
+            .replace(['=', '\t', '\r', '\n'], " "),
         dns1: get_text(state.dns1).trim().to_owned(),
         dns2: get_text(state.dns2).trim().to_owned(),
     };

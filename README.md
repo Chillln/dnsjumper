@@ -5,7 +5,7 @@ DNS Jumper 是一款面向 Windows 的轻量原生 Rust DNS 管理工具，界�
 ## 功能
 
 - 枚举已连接网卡，可选择单个网卡或“所有网络适配器”。
-- 内置常用 DNS；点击“DNS 列表…”可增加、修改、删除、排序（IPv4 / IPv6 均可）。绿色免安装版默认保存在程序同目录 `dns.txt`，安装版保存在 `%APPDATA%\DNSJumper\dns.txt`。
+- 内置常用 DNS；点击“DNS 列表…”可增加、修改、删除、排序（IPv4 / IPv6 均可）。绿色免安装版默认保存在程序同目录 `dnsjumper.ini`，安装版保存在 `%APPDATA%\DNSJumper\dnsjumper.ini`。
 - “最快 DNS”并行测速全部预设并自动选中最快的一项。
 - 自定义 IPv4 / IPv6 DNS，并可分别检查两个地址的解析时间。
 - “清除 DNS”恢复自动获取，应用或清除后自动刷新系统 DNS 解析缓存。
@@ -48,5 +48,5 @@ cargo clippy --release -- -D warnings
 
 推送到 `main` / `master` 或手动运行 GitHub Actions 会同时构建并上传绿色免安装版与安装版。推送 `v*.*.*` 标签会创建 GitHub Release 并附带两个版本：
 
-- **绿色免安装版**：`target/release/DNS-Jumper-<version>-Portable.zip`（解压后单文件 `dnsjumper.exe` 直接运行，配置随目录保存在 `dns.txt`）
+- **绿色免安装版**：`target/release/DNS-Jumper-<version>-Portable.zip`（解压后单文件 `dnsjumper.exe` 直接运行，配置随目录保存在 `dnsjumper.ini`）
 - **安装版**：`target/release/DNS-Jumper-<version>-Setup.exe`（NSIS 安装程序）

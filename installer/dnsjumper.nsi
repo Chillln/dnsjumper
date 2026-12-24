@@ -14,11 +14,6 @@ InstallDir "$PROGRAMFILES64\DNS Jumper"
 InstallDirRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNS Jumper" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-VIProductVersion "${APP_VERSION}.0"
-VIAddVersionKey "ProductName" "DNS Jumper"
-VIAddVersionKey "FileDescription" "DNS Jumper Windows Installer"
-VIAddVersionKey "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey "LegalCopyright" "Copyright (c) DNS Jumper contributors"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${__FILEDIR__}\..\resources\dnsjumper.ico"
@@ -32,6 +27,14 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) DNS Jumper contributors"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+VIProductVersion "${APP_VERSION}.0"
+VIFileVersion "${APP_VERSION}.0"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "DNS Jumper"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "DNS Jumper Windows 安装程序"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${APP_VERSION}.0"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) DNS Jumper contributors"
 
 Section "DNS Jumper" SEC_MAIN
   SetShellVarContext all

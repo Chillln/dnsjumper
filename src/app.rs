@@ -4,9 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_BTNFACE, CreateFontW, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT,
+    BeginPaint, COLOR_BTNFACE, CreateFontW, DeleteObject, EndPaint, GetDC, GetTextExtentPoint32W,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -362,6 +363,58 @@ fn fill_dns_combo(selected: usize) {
         }
     });
     send(combo, CB_SETCURSEL, selected, 0);
+    fit_combo_dropdown(combo);
+}
+
+/// 根据下拉项中最长文本动态调整展开宽度，避免长网卡名或 DNS 名被截断。
+fn fit_combo_dropdown(combo: HWND) {
+    let font = FONT.with(Cell::get);
+    if font == 0 {
+        return;
+    }
+    let count = send(combo, CB_GETCOUNT, 0, 0);
+    if count <= 0 {
+        return;
+    }
+    // 安全性：GetDC / SelectObject / GetTextExtentPoint32W / ReleaseDC 成对调用并恢复旧字体。
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(combo, &raw mut rect);
+        let min_width = (rect.right - rect.left).max(0);
+        let dpi = GetDpiForWindow(combo).max(96) as i32;
+
+        let hdc = GetDC(combo);
+        if hdc.is_null() {
+            return;
+        }
+        let previous = SelectObject(hdc, font as _);
+        let mut max_text = 0_i32;
+        for index in 0..count as usize {
+            let length = send(combo, CB_GETLBTEXTLEN, index, 0);
+            if length <= 0 {
+                continue;
+            }
+            let mut buffer = vec![0_u16; length as usize + 1];
+            let copied = send(combo, CB_GETLBTEXT, index, buffer.as_mut_ptr() as LPARAM);
+            if copied > 0 {
+                let mut size: SIZE = std::mem::zeroed();
+                if GetTextExtentPoint32W(hdc, buffer.as_ptr(), copied as i32, &raw mut size) != 0 {
+                    max_text = max_text.max(size.cx);
+                }
+            }
+        }
+        SelectObject(hdc, previous);
+        ReleaseDC(combo, hdc);
+
+        let padding = 16 * dpi / 96
+            + if count > 10 {
+                GetSystemMetrics(SM_CXVSCROLL)
+            } else {
+                0
+            };
+        let desired = (max_text + padding).max(min_width).min(480 * dpi / 96);
+        send(combo, CB_SETDROPPEDWIDTH, desired as WPARAM, 0);
+    }
 }
 
 fn layout(hwnd: HWND) {
@@ -422,6 +475,8 @@ fn layout(hwnd: HWND) {
         let combo_height = combo_rect.bottom - combo_rect.top;
         MoveWindow(handles.refresh, s(320), s(24), s(38), combo_height, 1);
         MoveWindow(handles.network, s(362), s(24), s(38), combo_height, 1);
+        fit_combo_dropdown(handles.adapter);
+        fit_combo_dropdown(handles.dns);
 
         let icon = ICON.with(|cell| cell.replace(0));
         if icon != 0 {
@@ -653,6 +708,7 @@ fn on_adapters(result: Result<Vec<Adapter>, String>) {
                 }
             }
             send(handles.adapter, CB_SETCURSEL, selected, 0);
+            fit_combo_dropdown(handles.adapter);
             let empty = adapters.is_empty();
             ADAPTERS.with(|cell| *cell.borrow_mut() = adapters);
             if empty {

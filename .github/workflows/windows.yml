@@ -41,7 +41,7 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $output = "target/release/DNS-Jumper-$version-Setup.exe"
-          makensis "/DAPP_VERSION=$version" "/DOUTPUT_FILE=$output" installer/dnsjumper.nsi
+          makensis /NOCD "/DAPP_VERSION=$version" "/DOUTPUT_FILE=$output" installer/dnsjumper.nsi
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v6

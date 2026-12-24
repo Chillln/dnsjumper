@@ -47,16 +47,23 @@ pub fn probe_one(server: IpAddr) -> Option<u128> {
 
     let destination = SocketAddr::new(server, 53);
     let tx_id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
-    let request = dns_query("example.com", tx_id);
+    // 使用随机子域名绕过路由器 / 运营商的缓存，测到的才是真实的递归解析耗时。
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let request = dns_query(&format!("dj{nonce:x}.example.com"), tx_id);
     let started = Instant::now();
     socket.send_to(&request, destination).ok()?;
 
     let mut response = [0_u8; 512];
-    let (length, _) = socket.recv_from(&mut response).ok()?;
+    let (length, from) = socket.recv_from(&mut response).ok()?;
+    if from.ip() != server {
+        return None;
+    }
     if length < 12
         || response[0..2] != request[0..2]
         || response[2] & 0x80 == 0
-        || response[3] & 0x0f != 0
+        || !matches!(response[3] & 0x0f, 0 | 3)
     {
         return None;
     }

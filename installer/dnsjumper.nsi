@@ -2,7 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "1.0.0"
 !endif
 !ifndef OUTPUT_FILE
   !define OUTPUT_FILE "${__FILEDIR__}\..\target\release\DNS-Jumper-Setup.exe"

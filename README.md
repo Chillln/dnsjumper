@@ -32,7 +32,7 @@ cargo clippy --release -- -D warnings
 .
 ├── .github/workflows/windows.yml   # Windows CI 与安装包发布
 ├── installer/dnsjumper.nsi         # NSIS 安装程序脚本
-├── resources/                      # 图标 (ico/png)、清单与资源定义
+├── resources/                      # 图标 (ico)、清单与资源定义
 ├── src/app.rs                      # Win32 主窗口\n├── src/settings.rs                 # DNS 列表管理窗口\n├── src/store.rs                    # DNS 列表持久化
 ├── src/dns/                        # DNS 预设、校验和延迟探测
 ├── src/platform/windows.rs         # Windows 网卡枚举和 DNS 修改

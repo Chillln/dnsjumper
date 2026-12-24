@@ -183,9 +183,27 @@ pub unsafe fn control(
     }
 }
 
-/// 当前界面字体（供设置窗口复用）。
-pub fn current_font() -> usize {
-    FONT.with(Cell::get)
+/// 创建按 DPI 缩放的标准界面字体（由调用方负责释放）。
+pub unsafe fn create_ui_font(dpi: i32) -> usize {
+    // 安全性：CreateFontW 参数合法，字体名称以 NUL 结尾。
+    unsafe {
+        CreateFontW(
+            -(9 * dpi / 72),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        ) as usize
+    }
 }
 
 pub fn run() {
@@ -350,23 +368,8 @@ fn layout(hwnd: HWND) {
         place(handles.settings, 10, 139, 92, 24);
         place(handles.status, 112, 148, 288, 16);
 
-        let font = CreateFontW(
-            -(9 * dpi / 72),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let old = FONT.with(|cell| cell.replace(font as usize));
+        let font = create_ui_font(dpi);
+        let old = FONT.with(|cell| cell.replace(font));
         for control in [
             handles.label1,
             handles.adapter,
@@ -761,6 +764,14 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                let font = FONT.with(|cell| cell.replace(0));
+                if font != 0 {
+                    DeleteObject(font as _);
+                }
+                let icon = ICON.with(|cell| cell.replace(0));
+                if icon != 0 {
+                    DestroyIcon(icon as _);
+                }
                 PostQuitMessage(0);
                 0
             }

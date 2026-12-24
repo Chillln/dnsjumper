@@ -3,16 +3,19 @@
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::COLOR_BTNFACE;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 use crate::app::{
-    ENTRIES, WM_ENTRIES_CHANGED, control, current_font, get_text, send, set_text, wide,
+    ENTRIES, WM_ENTRIES_CHANGED, control, create_ui_font, get_text, send, set_text, wide,
 };
 use crate::dns::{self, Entry};
 use crate::store;
@@ -28,26 +31,40 @@ const ID_RESET: i32 = 207;
 const CLIENT_W: i32 = 380;
 const CLIENT_H: i32 = 324;
 
+const BUTTON_SPECS: [(i32, &str, i32, i32); 6] = [
+    (ID_ADD, "添加", 8, 56),
+    (ID_SAVE, "保存修改", 68, 64),
+    (ID_DELETE, "删除", 136, 52),
+    (ID_UP, "上移", 208, 44),
+    (ID_DOWN, "下移", 256, 44),
+    (ID_RESET, "默认", 324, 48),
+];
+
+const COLUMN_SPECS: [(&str, i32); 3] = [("名称", 116), ("DNS 1", 110), ("DNS 2", 110)];
+
 #[derive(Clone, Copy)]
 struct Handles {
     window: HWND,
     owner: HWND,
     list: HWND,
+    labels: [HWND; 3],
     name: HWND,
     dns1: HWND,
     dns2: HWND,
+    buttons: [HWND; 6],
     status: HWND,
 }
 
 thread_local! {
     static STATE: Cell<Option<Handles>> = const { Cell::new(None) };
+    static FONT: Cell<usize> = const { Cell::new(0) };
 }
 
 fn state() -> Option<Handles> {
     STATE.with(Cell::get)
 }
 
-/// 让设置窗口内的键盘消息（Tab 切换等）在设置窗口内处理。
+/// 让设置窗口内的键盘消息（Tab 切换、Esc 关闭等）在设置窗口内处理。
 pub fn dialog_for(main: HWND, message: &MSG) -> HWND {
     if let Some(state) = state() {
         // 安全性：仅比较本进程窗口句柄。
@@ -84,25 +101,33 @@ pub fn open(owner: HWND) {
 
         let dpi = GetDpiForWindow(owner).max(96) as i32;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut rect = windows_sys::Win32::Foundation::RECT {
+        let mut rect = RECT {
             left: 0,
             top: 0,
             right: CLIENT_W * dpi / 96,
             bottom: CLIENT_H * dpi / 96,
         };
-        windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
-            &raw mut rect,
-            style,
-            0,
-            0,
-            dpi as u32,
-        );
+        AdjustWindowRectExForDpi(&raw mut rect, style, 0, 0, dpi as u32);
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        let mut parent: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+
+        let mut parent: RECT = std::mem::zeroed();
         GetWindowRect(owner, &raw mut parent);
-        let x = parent.left + (parent.right - parent.left - width) / 2;
-        let y = parent.top + (parent.bottom - parent.top - height) / 2;
+        let mut x = parent.left + (parent.right - parent.left - width) / 2;
+        let mut y = parent.top + (parent.bottom - parent.top - height) / 2;
+
+        // 将坐标限制在当前显示器工作区内，避免主窗口靠边时设置窗超出屏幕。
+        let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &raw mut info) != 0 {
+            let work = info.rcWork;
+            let max_x = (work.right - width).max(work.left);
+            let max_y = (work.bottom - height).max(work.top);
+            x = x.clamp(work.left, max_x);
+            y = y.clamp(work.top, max_y);
+        }
+
         let hwnd = CreateWindowExW(
             0,
             class_name,
@@ -135,7 +160,7 @@ unsafe fn create_controls(hwnd: HWND, owner: HWND) {
     const EDIT: u32 = ES_AUTOHSCROLL as u32 | TAB;
 
     // 安全性：以下均为标准系统控件创建。
-    let (list, name, dns1, dns2, status, parts) = unsafe {
+    let handles = unsafe {
         let list = control(
             hwnd,
             w!("SysListView32"),
@@ -152,57 +177,9 @@ unsafe fn create_controls(hwnd: HWND, owner: HWND) {
         let name = control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, 0);
         let dns1 = control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, 0);
         let dns2 = control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, 0);
-        let buttons = [
-            (control(hwnd, w!("BUTTON"), "添加", PUSH, 0, ID_ADD), 8, 56),
-            (
-                control(hwnd, w!("BUTTON"), "保存修改", PUSH, 0, ID_SAVE),
-                68,
-                64,
-            ),
-            (
-                control(hwnd, w!("BUTTON"), "删除", PUSH, 0, ID_DELETE),
-                136,
-                52,
-            ),
-            (control(hwnd, w!("BUTTON"), "上移", PUSH, 0, ID_UP), 208, 44),
-            (
-                control(hwnd, w!("BUTTON"), "下移", PUSH, 0, ID_DOWN),
-                256,
-                44,
-            ),
-            (
-                control(hwnd, w!("BUTTON"), "默认", PUSH, 0, ID_RESET),
-                324,
-                48,
-            ),
-        ];
+        let buttons =
+            BUTTON_SPECS.map(|(id, text, _, _)| control(hwnd, w!("BUTTON"), text, PUSH, 0, id));
         let status = control(hwnd, w!("STATIC"), "", 0x4000, 0, 0);
-        (list, name, dns1, dns2, status, (labels, buttons))
-    };
-    let (labels, buttons) = parts;
-
-    // 安全性：仅布局本进程控件。
-    unsafe {
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let s = |value: i32| value * dpi / 96;
-        MoveWindow(list, s(8), s(8), s(364), s(176), 1);
-        for (index, label) in labels.iter().enumerate() {
-            MoveWindow(*label, s(8), s(194 + 26 * index as i32), s(50), s(18), 1);
-        }
-        MoveWindow(name, s(60), s(190), s(312), s(23), 1);
-        MoveWindow(dns1, s(60), s(216), s(312), s(23), 1);
-        MoveWindow(dns2, s(60), s(242), s(312), s(23), 1);
-        for (button, x, width) in buttons {
-            MoveWindow(button, s(x), s(272), s(width), s(24), 1);
-        }
-        MoveWindow(status, s(8), s(302), s(364), s(16), 1);
-        let font = current_font();
-        let mut all = vec![list, name, dns1, dns2, status];
-        all.extend(labels);
-        all.extend(buttons.iter().map(|(button, _, _)| *button));
-        for control in all {
-            SendMessageW(control, WM_SETFONT, font, 1);
-        }
 
         send(
             list,
@@ -210,31 +187,68 @@ unsafe fn create_controls(hwnd: HWND, owner: HWND) {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as LPARAM,
         );
-        for (index, (title, width)) in [("名称", 130), ("DNS 1", 118), ("DNS 2", 100)]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, (title, _)) in COLUMN_SPECS.iter().enumerate() {
             let mut text = wide(title);
             let mut column: LVCOLUMNW = std::mem::zeroed();
             column.mask = LVCF_TEXT | LVCF_WIDTH;
-            column.cx = s(width);
+            column.cx = 100;
             column.pszText = text.as_mut_ptr();
             send(list, LVM_INSERTCOLUMNW, index, &raw const column as LPARAM);
         }
-    }
 
-    STATE.with(|cell| {
-        cell.set(Some(Handles {
+        Handles {
             window: hwnd,
             owner,
             list,
+            labels,
             name,
             dns1,
             dns2,
+            buttons,
             status,
-        }));
-    });
+        }
+    };
+
+    STATE.with(|cell| cell.set(Some(handles)));
+    layout(hwnd);
     refill(0);
+}
+
+fn layout(hwnd: HWND) {
+    let Some(state) = state() else { return };
+    // 安全性：仅布局本进程控件并管理本窗口独立字体句柄。
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let s = |value: i32| value * dpi / 96;
+
+        MoveWindow(state.list, s(8), s(8), s(364), s(176), 1);
+        for (index, label) in state.labels.iter().enumerate() {
+            MoveWindow(*label, s(8), s(194 + 26 * index as i32), s(50), s(18), 1);
+        }
+        MoveWindow(state.name, s(60), s(190), s(312), s(23), 1);
+        MoveWindow(state.dns1, s(60), s(216), s(312), s(23), 1);
+        MoveWindow(state.dns2, s(60), s(242), s(312), s(23), 1);
+        for (button, (_, _, x, width)) in state.buttons.iter().zip(BUTTON_SPECS.iter()) {
+            MoveWindow(*button, s(*x), s(272), s(*width), s(24), 1);
+        }
+        MoveWindow(state.status, s(8), s(302), s(364), s(16), 1);
+
+        let font = create_ui_font(dpi);
+        let old = FONT.with(|cell| cell.replace(font));
+        let mut all = vec![state.list, state.name, state.dns1, state.dns2, state.status];
+        all.extend(state.labels);
+        all.extend(state.buttons);
+        for control in all {
+            SendMessageW(control, WM_SETFONT, font, 1);
+        }
+        if old != 0 {
+            DeleteObject(old as _);
+        }
+
+        for (index, (_, width)) in COLUMN_SPECS.iter().enumerate() {
+            send(state.list, LVM_SETCOLUMNWIDTH, index, s(*width) as LPARAM);
+        }
+    }
 }
 
 fn set_cell(list: HWND, row: usize, column: i32, text: &str) {
@@ -311,7 +325,7 @@ fn load_row_into_edits() {
 fn read_form() -> Result<Entry, String> {
     let state = state().ok_or_else(|| "窗口未就绪。".to_owned())?;
     let entry = Entry {
-        name: get_text(state.name).trim().replace('\t', " "),
+        name: get_text(state.name).trim().replace(['\t', '\r', '\n'], " "),
         dns1: get_text(state.dns1).trim().to_owned(),
         dns2: get_text(state.dns2).trim().to_owned(),
     };
@@ -340,6 +354,12 @@ fn commit(select: usize) {
 fn on_command(id: i32) {
     let count = ENTRIES.with(|cell| cell.borrow().len());
     match id {
+        IDCANCEL => {
+            if let Some(state) = state() {
+                // 安全性：销毁当前设置窗口。
+                unsafe { DestroyWindow(state.window) };
+            }
+        }
         ID_ADD => match read_form() {
             Ok(entry) => {
                 ENTRIES.with(|cell| cell.borrow_mut().push(entry));
@@ -441,11 +461,29 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_DPICHANGED => {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                layout(hwnd);
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                let font = FONT.with(|cell| cell.replace(0));
+                if font != 0 {
+                    DeleteObject(font as _);
+                }
                 STATE.with(|cell| cell.set(None));
                 0
             }

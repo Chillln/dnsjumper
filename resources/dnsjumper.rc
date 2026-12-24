@@ -1,2 +1,8 @@
 1 ICON "resources/dnsjumper.ico"
 1 24 "resources/dnsjumper.manifest"
+101 ICON "resources/icons/apply.ico"
+102 ICON "resources/icons/fastest.ico"
+103 ICON "resources/icons/clear.ico"
+104 ICON "resources/icons/list.ico"
+105 ICON "resources/icons/refresh.ico"
+106 ICON "resources/icons/network.ico"

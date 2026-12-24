@@ -11,7 +11,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    BCM_SETIMAGELIST, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_CENTER, BUTTON_IMAGELIST_ALIGN_LEFT,
+    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, ILC_COLOR32, ILC_MASK,
+    INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
+    InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -42,7 +46,14 @@ const WM_FASTEST: u32 = WM_APP + 3;
 const WM_PROBE: u32 = WM_APP + 4;
 pub const WM_ENTRIES_CHANGED: u32 = WM_APP + 10;
 
-const CLIENT_W: i32 = 410;
+const ICON_APPLY: u16 = 101;
+const ICON_FASTEST: u16 = 102;
+const ICON_CLEAR: u16 = 103;
+const ICON_LIST: u16 = 104;
+const ICON_REFRESH: u16 = 105;
+const ICON_NETWORK: u16 = 106;
+
+const CLIENT_W: i32 = 420;
 const CLIENT_H: i32 = 168;
 
 #[derive(Clone, Copy)]
@@ -74,6 +85,7 @@ thread_local! {
     static ICON: Cell<usize> = const { Cell::new(0) };
     static KEEP_STATUS: Cell<bool> = const { Cell::new(false) };
     static PROBE_GEN: Cell<[u32; 2]> = const { Cell::new([0, 0]) };
+    static BUTTON_ICONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 fn bump_probe(slot: usize) -> u32 {
@@ -233,7 +245,7 @@ pub fn run() {
     unsafe {
         let init = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_WIN95_CLASSES,
         };
         InitCommonControlsEx(&raw const init);
 
@@ -305,6 +317,7 @@ unsafe fn create_controls(hwnd: HWND) {
     const TAB: u32 = WS_TABSTOP;
     const COMBO: u32 = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | TAB;
     const PUSH: u32 = BS_PUSHBUTTON as u32 | TAB;
+    const LEFT_PUSH: u32 = BS_PUSHBUTTON as u32 | BS_LEFT as u32 | TAB;
     const EDIT: u32 = ES_AUTOHSCROLL as u32 | TAB;
 
     // 安全性：以下均为标准系统控件创建。
@@ -312,8 +325,8 @@ unsafe fn create_controls(hwnd: HWND) {
         Handles {
             label1: control(hwnd, w!("STATIC"), "选择网络适配器", 0, 0, 0),
             adapter: control(hwnd, w!("COMBOBOX"), "", COMBO, 0, ID_ADAPTER),
-            refresh: control(hwnd, w!("BUTTON"), "刷新", PUSH, 0, ID_REFRESH),
-            network: control(hwnd, w!("BUTTON"), "网络", PUSH, 0, ID_NETWORK),
+            refresh: control(hwnd, w!("BUTTON"), "", PUSH, 0, ID_REFRESH),
+            network: control(hwnd, w!("BUTTON"), "", PUSH, 0, ID_NETWORK),
             label2: control(hwnd, w!("STATIC"), "选择一个 DNS 服务器", 0, 0, 0),
             dns: control(hwnd, w!("COMBOBOX"), "", COMBO, 0, ID_DNS),
             custom: control(
@@ -332,17 +345,28 @@ unsafe fn create_controls(hwnd: HWND) {
                 hwnd,
                 w!("BUTTON"),
                 "应用 DNS",
-                BS_DEFPUSHBUTTON as u32 | TAB,
+                BS_DEFPUSHBUTTON as u32 | BS_LEFT as u32 | TAB,
                 0,
                 ID_APPLY,
             ),
-            fastest: control(hwnd, w!("BUTTON"), "最快 DNS", PUSH, 0, ID_FASTEST),
-            clear: control(hwnd, w!("BUTTON"), "清除 DNS", PUSH, 0, ID_CLEAR),
-            settings: control(hwnd, w!("BUTTON"), "DNS 列表…", PUSH, 0, ID_SETTINGS),
+            fastest: control(hwnd, w!("BUTTON"), "最快 DNS", LEFT_PUSH, 0, ID_FASTEST),
+            clear: control(hwnd, w!("BUTTON"), "清除 DNS", LEFT_PUSH, 0, ID_CLEAR),
+            settings: control(hwnd, w!("BUTTON"), "DNS 列表…", LEFT_PUSH, 0, ID_SETTINGS),
             status: control(hwnd, w!("STATIC"), "", 0x4000, 0, 0),
         }
     };
     HANDLES.with(|cell| cell.set(Some(handles)));
+
+    // 安全性：为纯图标按钮绑定系统悬停提示。
+    unsafe {
+        attach_tooltips(
+            hwnd,
+            &[
+                (handles.refresh, "刷新网络适配器"),
+                (handles.network, "打开 Windows 网络连接"),
+            ],
+        );
+    }
 
     add_item(handles.adapter, "- 所有网络适配器");
     send(handles.adapter, CB_SETCURSEL, 0, 0);
@@ -417,6 +441,119 @@ fn fit_combo_dropdown(combo: HWND) {
     }
 }
 
+/// 为纯图标按钮注册原生系统悬停提示。
+unsafe fn attach_tooltips(parent: HWND, items: &[(HWND, &str)]) {
+    // 安全性：创建由 parent 持有的 Tooltip 控件并依次注册各子按钮句柄。
+    unsafe {
+        let tip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if tip.is_null() {
+            return;
+        }
+        send(tip, TTM_SETMAXTIPWIDTH, 0, 260);
+        for &(target, text) in items {
+            let mut buffer = wide(text);
+            let info = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: parent,
+                uId: target as usize,
+                lpszText: buffer.as_mut_ptr(),
+                ..Default::default()
+            };
+            send(tip, TTM_ADDTOOLW, 0, &raw const info as LPARAM);
+        }
+    }
+}
+
+/// 按当前 DPI 选择原尺寸多分辨率 Lucide 图标，通过原生 ImageList 挂到按钮上。
+unsafe fn apply_button_icons(handles: Handles, dpi: i32) {
+    let icon_px = match dpi {
+        ..=108 => 16,
+        109..=132 => 20,
+        133..=168 => 24,
+        _ => 32,
+    };
+    let s = |value: i32| value * dpi / 96;
+    let specs = [
+        (handles.apply, ICON_APPLY, false),
+        (handles.fastest, ICON_FASTEST, false),
+        (handles.clear, ICON_CLEAR, false),
+        (handles.settings, ICON_LIST, false),
+        (handles.refresh, ICON_REFRESH, true),
+        (handles.network, ICON_NETWORK, true),
+    ];
+
+    // 安全性：先为每个按钮绑定新 ImageList，再销毁旧列表与临时 HICON，避免悬空引用。
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let mut next_lists = Vec::with_capacity(specs.len());
+        for (button, resource_id, centered) in specs {
+            let hicon = LoadImageW(
+                instance,
+                resource_id as usize as PCWSTR,
+                IMAGE_ICON,
+                icon_px,
+                icon_px,
+                LR_DEFAULTCOLOR,
+            ) as HICON;
+            if hicon.is_null() {
+                continue;
+            }
+            let himl = ImageList_Create(icon_px, icon_px, ILC_COLOR32 | ILC_MASK, 1, 0);
+            if himl != 0 {
+                ImageList_ReplaceIcon(himl, -1, hicon);
+                let config = BUTTON_IMAGELIST {
+                    himl,
+                    margin: if centered {
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        }
+                    } else {
+                        RECT {
+                            left: s(8),
+                            top: 0,
+                            right: s(5),
+                            bottom: 0,
+                        }
+                    },
+                    uAlign: if centered {
+                        BUTTON_IMAGELIST_ALIGN_CENTER
+                    } else {
+                        BUTTON_IMAGELIST_ALIGN_LEFT
+                    },
+                };
+                send(button, BCM_SETIMAGELIST, 0, &raw const config as LPARAM);
+                next_lists.push(himl as usize);
+            }
+            DestroyIcon(hicon);
+        }
+
+        let previous =
+            BUTTON_ICONS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_lists));
+        for himl in previous {
+            if himl != 0 {
+                ImageList_Destroy(himl as _);
+            }
+        }
+    }
+}
+
 fn layout(hwnd: HWND) {
     let handles = handles();
     // 安全性：仅操作本进程窗口与 GDI 对象。
@@ -427,21 +564,21 @@ fn layout(hwnd: HWND) {
             MoveWindow(control, s(x), s(y), s(width), s(height), 1);
         };
 
-        place(handles.label1, 112, 8, 288, 16);
-        place(handles.adapter, 112, 24, 204, 200);
+        place(handles.label1, 122, 8, 288, 16);
+        place(handles.adapter, 122, 24, 228, 200);
 
-        place(handles.label2, 112, 54, 288, 16);
-        place(handles.dns, 112, 70, 288, 240);
-        place(handles.custom, 112, 98, 288, 18);
-        place(handles.edit1, 112, 118, 98, 24);
-        place(handles.test1, 212, 118, 42, 24);
-        place(handles.edit2, 258, 118, 98, 24);
-        place(handles.test2, 358, 118, 42, 24);
-        place(handles.apply, 10, 58, 92, 24);
-        place(handles.fastest, 10, 85, 92, 24);
-        place(handles.clear, 10, 112, 92, 24);
-        place(handles.settings, 10, 139, 92, 24);
-        place(handles.status, 112, 148, 288, 16);
+        place(handles.label2, 122, 54, 288, 16);
+        place(handles.dns, 122, 70, 288, 240);
+        place(handles.custom, 122, 98, 288, 18);
+        place(handles.edit1, 122, 118, 98, 24);
+        place(handles.test1, 222, 118, 42, 24);
+        place(handles.edit2, 268, 118, 98, 24);
+        place(handles.test2, 368, 118, 42, 24);
+        place(handles.apply, 10, 58, 102, 24);
+        place(handles.fastest, 10, 85, 102, 24);
+        place(handles.clear, 10, 112, 102, 24);
+        place(handles.settings, 10, 139, 102, 24);
+        place(handles.status, 122, 148, 288, 16);
 
         let font = create_ui_font(dpi);
         let old = FONT.with(|cell| cell.replace(font));
@@ -473,8 +610,9 @@ fn layout(hwnd: HWND) {
         let mut combo_rect: RECT = std::mem::zeroed();
         GetWindowRect(handles.adapter, &raw mut combo_rect);
         let combo_height = combo_rect.bottom - combo_rect.top;
-        MoveWindow(handles.refresh, s(320), s(24), s(38), combo_height, 1);
-        MoveWindow(handles.network, s(362), s(24), s(38), combo_height, 1);
+        MoveWindow(handles.refresh, s(354), s(24), s(26), combo_height, 1);
+        MoveWindow(handles.network, s(384), s(24), s(26), combo_height, 1);
+        apply_button_icons(handles, dpi);
         fit_combo_dropdown(handles.adapter);
         fit_combo_dropdown(handles.dns);
 
@@ -840,7 +978,7 @@ unsafe extern "system" fn window_proc(
                     let size = 48 * dpi / 96;
                     DrawIconEx(
                         hdc,
-                        32 * dpi / 96,
+                        37 * dpi / 96,
                         6 * dpi / 96,
                         icon as _,
                         size,
@@ -854,6 +992,11 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                for himl in BUTTON_ICONS.with(|cell| std::mem::take(&mut *cell.borrow_mut())) {
+                    if himl != 0 {
+                        ImageList_Destroy(himl as _);
+                    }
+                }
                 let font = FONT.with(|cell| cell.replace(0));
                 if font != 0 {
                     DeleteObject(font as _);

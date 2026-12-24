@@ -54,6 +54,24 @@ jobs:
           $output = "target/release/DNS-Jumper-$version-Setup.exe"
           makensis /NOCD /INPUTCHARSET UTF8 "/DAPP_VERSION=$version" "/DOUTPUT_FILE=$output" installer/dnsjumper.nsi
 
+      - name: Verify installer output
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem target/release/DNS-Jumper-*-Setup.exe | Select-Object -First 1
+          $installDir = Join-Path $env:RUNNER_TEMP "dnsjumper-install-test"
+          Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$installDir" -Wait
+          if (-not (Test-Path (Join-Path $installDir "dnsjumper.exe"))) {
+            throw "Installer did not install dnsjumper.exe into $installDir"
+          }
+          if (-not (Test-Path (Join-Path $installDir "uninstall.exe"))) {
+            throw "Installer did not generate uninstall.exe in $installDir"
+          }
+          Start-Process -FilePath (Join-Path $installDir "uninstall.exe") -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Path (Join-Path $installDir "dnsjumper.exe")) {
+            throw "Uninstaller did not remove dnsjumper.exe from $installDir"
+          }
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@v6
         with:

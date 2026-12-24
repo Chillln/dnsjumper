@@ -55,7 +55,7 @@ Section "DNS Jumper" SEC_MAIN
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNS Jumper" "NoRepair" 1
 SectionEnd
 
-Section "卸载 DNS Jumper"
+Section "Uninstall"
   SetShellVarContext all
   Delete "$DESKTOP\DNS Jumper.lnk"
   Delete "$SMPROGRAMS\DNS Jumper\DNS Jumper.lnk"

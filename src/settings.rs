@@ -12,10 +12,11 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{PCWSTR, w};
+use windows_sys::core::w;
 
 use crate::app::{
-    ENTRIES, WM_ENTRIES_CHANGED, control, create_ui_font, get_text, send, set_text, wide,
+    ENTRIES, WM_ENTRIES_CHANGED, control, create_ui_font, get_text, load_app_icon, send, set_text,
+    wide,
 };
 use crate::dns::{self, Entry};
 use crate::store;
@@ -85,19 +86,21 @@ pub fn open(owner: HWND) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class_name = w!("DnsJumperList");
-        let class = WNDCLASSW {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: LoadIconW(instance, 1 as PCWSTR),
+            hIcon: load_app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as usize as _,
             lpszMenuName: null(),
             lpszClassName: class_name,
+            hIconSm: load_app_icon(true),
         };
-        RegisterClassW(&raw const class);
+        RegisterClassExW(&raw const class);
 
         let dpi = GetDpiForWindow(owner).max(96) as i32;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;

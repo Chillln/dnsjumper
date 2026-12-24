@@ -206,6 +206,26 @@ pub unsafe fn create_ui_font(dpi: i32) -> usize {
     }
 }
 
+/// 加载系统标准尺寸的应用图标（大图标用于任务栏，小图标用于标题栏）。
+pub unsafe fn load_app_icon(small: bool) -> HICON {
+    // 安全性：GetSystemMetrics 与 LoadImageW 使用共享资源句柄，无需手动释放。
+    unsafe {
+        let (mx, my) = if small {
+            (SM_CXSMICON, SM_CYSMICON)
+        } else {
+            (SM_CXICON, SM_CYICON)
+        };
+        LoadImageW(
+            GetModuleHandleW(null()),
+            1 as PCWSTR,
+            IMAGE_ICON,
+            GetSystemMetrics(mx),
+            GetSystemMetrics(my),
+            LR_SHARED,
+        ) as HICON
+    }
+}
+
 pub fn run() {
     ENTRIES.with(|cell| *cell.borrow_mut() = store::load());
     // 安全性：标准 Win32 窗口创建与消息循环，所有指针在调用期间有效。
@@ -218,19 +238,21 @@ pub fn run() {
 
         let instance = GetModuleHandleW(null());
         let class_name = w!("DnsJumperWindow");
-        let class = WNDCLASSW {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: LoadIconW(instance, 1 as PCWSTR),
+            hIcon: load_app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as usize as _,
             lpszMenuName: null(),
             lpszClassName: class_name,
+            hIconSm: load_app_icon(true),
         };
-        RegisterClassW(&raw const class);
+        RegisterClassExW(&raw const class);
 
         let dpi = GetDpiForSystem();
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -358,10 +380,10 @@ fn layout(hwnd: HWND) {
         place(handles.label2, 112, 54, 288, 16);
         place(handles.dns, 112, 70, 288, 240);
         place(handles.custom, 112, 98, 288, 18);
-        place(handles.edit1, 112, 118, 102, 24);
-        place(handles.test1, 218, 118, 38, 24);
-        place(handles.edit2, 260, 118, 102, 24);
-        place(handles.test2, 366, 118, 34, 24);
+        place(handles.edit1, 112, 118, 98, 24);
+        place(handles.test1, 212, 118, 42, 24);
+        place(handles.edit2, 258, 118, 98, 24);
+        place(handles.test2, 358, 118, 42, 24);
         place(handles.apply, 10, 58, 92, 24);
         place(handles.fastest, 10, 85, 92, 24);
         place(handles.clear, 10, 112, 92, 24);
@@ -476,6 +498,18 @@ fn current_servers() -> Result<Vec<IpAddr>, String> {
     dns::parse_servers(&get_text(handles.edit1), &get_text(handles.edit2))
 }
 
+fn set_busy(busy: bool) {
+    BUSY.with(|cell| cell.set(busy));
+    let handles = handles();
+    let enabled = i32::from(!busy);
+    // 安全性：仅切换本进程操作按钮的可用状态。
+    unsafe {
+        EnableWindow(handles.apply, enabled);
+        EnableWindow(handles.fastest, enabled);
+        EnableWindow(handles.clear, enabled);
+    }
+}
+
 fn start_job(
     hwnd: HWND,
     message: &str,
@@ -484,7 +518,7 @@ fn start_job(
     if BUSY.with(Cell::get) {
         return;
     }
-    BUSY.with(|cell| cell.set(true));
+    set_busy(true);
     set_status(message);
     let hwnd = hwnd as usize;
     std::thread::spawn(move || post_boxed(hwnd, WM_DONE, 0, job()));
@@ -555,7 +589,7 @@ fn on_command(hwnd: HWND, id: i32, notify: u32) {
             if BUSY.with(Cell::get) {
                 return;
             }
-            BUSY.with(|cell| cell.set(true));
+            set_busy(true);
             set_status("正在测试 DNS 列表，请稍候…");
             let entries = ENTRIES.with(|cell| cell.borrow().clone());
             let hwnd = hwnd as usize;
@@ -632,7 +666,7 @@ fn on_adapters(result: Result<Vec<Adapter>, String>) {
 }
 
 fn on_fastest(result: Option<(usize, u128)>) {
-    BUSY.with(|cell| cell.set(false));
+    set_busy(false);
     let handles = handles();
     let Some((index, latency)) = result else {
         return set_status("没有 DNS 服务器响应，请检查网络连接。");
@@ -686,7 +720,7 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DONE => {
-                BUSY.with(|cell| cell.set(false));
+                set_busy(false);
                 let result: Result<String, String> = take_boxed(lparam);
                 match result {
                     Ok(text) => {

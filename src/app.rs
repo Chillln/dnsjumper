@@ -81,6 +81,7 @@ thread_local! {
     static ADAPTERS: RefCell<Vec<Adapter>> = const { RefCell::new(Vec::new()) };
     pub static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    static REFRESHING: Cell<bool> = const { Cell::new(false) };
     static FONT: Cell<usize> = const { Cell::new(0) };
     static ICON: Cell<usize> = const { Cell::new(0) };
     static KEEP_STATUS: Cell<bool> = const { Cell::new(false) };
@@ -413,12 +414,13 @@ fn fit_combo_dropdown(combo: HWND) {
         }
         let previous = SelectObject(hdc, font as _);
         let mut max_text = 0_i32;
+        let mut buffer = Vec::new();
         for index in 0..count as usize {
             let length = send(combo, CB_GETLBTEXTLEN, index, 0);
             if length <= 0 {
                 continue;
             }
-            let mut buffer = vec![0_u16; length as usize + 1];
+            buffer.resize(length as usize + 1, 0_u16);
             let copied = send(combo, CB_GETLBTEXT, index, buffer.as_mut_ptr() as LPARAM);
             if copied > 0 {
                 let mut size: SIZE = std::mem::zeroed();
@@ -682,8 +684,18 @@ fn selected_adapters() -> Vec<Adapter> {
     })
 }
 
+/// 使用小栈空间派生轻量后台线程，避免默认 2 MB 线程栈开销。
+fn spawn_worker(task: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(task);
+}
+
 fn spawn_refresh(hwnd: usize) {
-    std::thread::spawn(move || post_boxed(hwnd, WM_ADAPTERS, 0, platform::list_adapters()));
+    if REFRESHING.with(|cell| cell.replace(true)) {
+        return;
+    }
+    spawn_worker(move || post_boxed(hwnd, WM_ADAPTERS, 0, platform::list_adapters()));
 }
 
 fn current_servers() -> Result<Vec<IpAddr>, String> {
@@ -714,24 +726,36 @@ fn start_job(
     set_busy(true);
     set_status(message);
     let hwnd = hwnd as usize;
-    std::thread::spawn(move || post_boxed(hwnd, WM_DONE, 0, job()));
+    spawn_worker(move || post_boxed(hwnd, WM_DONE, 0, job()));
 }
 
 fn show_adapter_dns() {
     let index = send(handles().adapter, CB_GETCURSEL, 0, 0);
-    if index > 0
-        && let Some(adapter) = selected_adapters().first()
-    {
-        let mut all = adapter.ipv4_dns.clone();
-        all.extend(adapter.ipv6_dns.iter().cloned());
-        set_status(&if all.is_empty() {
-            "当前 DNS：自动获取".to_owned()
-        } else {
-            format!("当前 DNS：{}", all.join(" · "))
-        });
-    } else {
+    if index <= 0 {
         set_status("");
+        return;
     }
+    let summary = ADAPTERS.with(|cell| {
+        let adapters = cell.borrow();
+        let adapter = adapters.get(index as usize - 1)?;
+        if adapter.ipv4_dns.is_empty() && adapter.ipv6_dns.is_empty() {
+            return Some("当前 DNS：自动获取".to_owned());
+        }
+        let mut text = String::from("当前 DNS：");
+        for (idx, addr) in adapter
+            .ipv4_dns
+            .iter()
+            .chain(adapter.ipv6_dns.iter())
+            .enumerate()
+        {
+            if idx > 0 {
+                text.push_str(" · ");
+            }
+            text.push_str(addr);
+        }
+        Some(text)
+    });
+    set_status(summary.as_deref().unwrap_or(""));
 }
 
 fn on_command(hwnd: HWND, id: i32, notify: u32) {
@@ -786,7 +810,7 @@ fn on_command(hwnd: HWND, id: i32, notify: u32) {
             set_status("正在测试 DNS 列表，请稍候…");
             let entries = ENTRIES.with(|cell| cell.borrow().clone());
             let hwnd = hwnd as usize;
-            std::thread::spawn(move || {
+            spawn_worker(move || {
                 post_boxed(hwnd, WM_FASTEST, 0, dns::probe_fastest(&entries));
             });
         }
@@ -802,7 +826,7 @@ fn on_command(hwnd: HWND, id: i32, notify: u32) {
             let generation = bump_probe(slot);
             set_text(button, "…");
             let hwnd = hwnd as usize;
-            std::thread::spawn(move || {
+            spawn_worker(move || {
                 post_boxed(hwnd, WM_PROBE, slot, (generation, dns::probe_one(address)));
             });
         }
@@ -825,28 +849,39 @@ fn notify(hwnd: HWND, text: &str, error: bool) {
 }
 
 fn on_adapters(result: Result<Vec<Adapter>, String>) {
+    REFRESHING.with(|cell| cell.set(false));
     let handles = handles();
     match result {
         Ok(adapters) => {
-            let previous = {
-                let index = send(handles.adapter, CB_GETCURSEL, 0, 0);
-                ADAPTERS.with(|cell| {
-                    (index > 0)
-                        .then(|| cell.borrow().get(index as usize - 1).map(|a| a.id.clone()))
-                        .flatten()
-                })
-            };
-            send(handles.adapter, CB_RESETCONTENT, 0, 0);
-            add_item(handles.adapter, "- 所有网络适配器");
-            let mut selected = 0;
-            for (index, adapter) in adapters.iter().enumerate() {
-                add_item(handles.adapter, &adapter.name);
-                if previous.as_deref() == Some(adapter.id.as_str()) {
-                    selected = index + 1;
+            let list_changed = ADAPTERS.with(|cell| {
+                let current = cell.borrow();
+                current.len() != adapters.len()
+                    || current
+                        .iter()
+                        .zip(adapters.iter())
+                        .any(|(a, b)| a.id != b.id || a.name != b.name)
+            });
+            if list_changed {
+                let previous = {
+                    let index = send(handles.adapter, CB_GETCURSEL, 0, 0);
+                    ADAPTERS.with(|cell| {
+                        (index > 0)
+                            .then(|| cell.borrow().get(index as usize - 1).map(|a| a.id.clone()))
+                            .flatten()
+                    })
+                };
+                send(handles.adapter, CB_RESETCONTENT, 0, 0);
+                add_item(handles.adapter, "- 所有网络适配器");
+                let mut selected = 0;
+                for (index, adapter) in adapters.iter().enumerate() {
+                    add_item(handles.adapter, &adapter.name);
+                    if previous.as_deref() == Some(adapter.id.as_str()) {
+                        selected = index + 1;
+                    }
                 }
+                send(handles.adapter, CB_SETCURSEL, selected, 0);
+                fit_combo_dropdown(handles.adapter);
             }
-            send(handles.adapter, CB_SETCURSEL, selected, 0);
-            fit_combo_dropdown(handles.adapter);
             let empty = adapters.is_empty();
             ADAPTERS.with(|cell| *cell.borrow_mut() = adapters);
             if empty {

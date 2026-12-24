@@ -228,9 +228,21 @@ fn layout(hwnd: HWND) {
 
         let font = create_ui_font(dpi);
         let old = FONT.with(|cell| cell.replace(font));
-        let mut all = vec![state.list, state.name, state.dns1, state.dns2];
-        all.extend(state.labels);
-        all.extend(state.buttons);
+        let all = [
+            state.list,
+            state.name,
+            state.dns1,
+            state.dns2,
+            state.labels[0],
+            state.labels[1],
+            state.labels[2],
+            state.buttons[0],
+            state.buttons[1],
+            state.buttons[2],
+            state.buttons[3],
+            state.buttons[4],
+            state.buttons[5],
+        ];
         for control in all {
             SendMessageW(control, WM_SETFONT, font, 1);
         }

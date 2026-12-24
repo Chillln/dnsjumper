@@ -9,8 +9,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
     DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
-    IP_ADAPTER_DNS_SERVER_ADDRESS_XP, SetInterfaceDnsSettings,
+    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+    IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP, SetInterfaceDnsSettings,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
@@ -24,8 +24,8 @@ use windows_sys::core::GUID;
 use super::Adapter;
 
 pub fn list_adapters() -> Result<Vec<Adapter>, String> {
-    // 使用 u64 缓冲区保证 8 字节对齐，满足 IP_ADAPTER_ADDRESSES_LH 的对齐要求。
-    let mut storage = vec![0_u64; (16 * 1024) / size_of::<u64>()];
+    // 使用 u64 缓冲区保证 8 字节对齐，并跳过单播/任播/组播地址以显著减小内核拷贝体积。
+    let mut storage = vec![0_u64; (8 * 1024) / size_of::<u64>()];
     let first = loop {
         let mut required_size = u32::try_from(storage.len() * size_of::<u64>())
             .map_err(|_| "Windows 返回了无效的网卡缓冲区大小。".to_owned())?;
@@ -33,7 +33,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
         let result = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC),
-                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                 null::<c_void>(),
                 storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
                 &raw mut required_size,

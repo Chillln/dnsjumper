@@ -1,511 +1,734 @@
+//! 原生 Win32 主窗口：布局参考经典 DNS Jumper，仅使用系统标准控件。
+
+use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
+use std::ptr::{null, null_mut};
 
-use iced::widget::{
-    Column, Row, button, checkbox, column, container, pick_list, row, text, text_input,
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, COLOR_BTNFACE, CreateFontW, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{PCWSTR, w};
 
-use crate::dns::{self, DnsPreset, PRESETS, ProbeResult};
+use crate::dns::{self, Entry};
 use crate::platform::{self, Adapter};
+use crate::{settings, store};
 
-const WINDOW: Color = Color::from_rgb(0.95, 0.96, 0.97);
-const PANEL: Color = Color::from_rgb(1.0, 1.0, 1.0);
-const LINE: Color = Color::from_rgb(0.80, 0.83, 0.86);
-const TEXT: Color = Color::from_rgb(0.13, 0.16, 0.20);
-const MUTED: Color = Color::from_rgb(0.39, 0.43, 0.48);
-const BLUE: Color = Color::from_rgb(0.12, 0.43, 0.77);
-const BLUE_HOVER: Color = Color::from_rgb(0.09, 0.36, 0.67);
-const ERROR: Color = Color::from_rgb(0.72, 0.20, 0.18);
+const ID_ADAPTER: i32 = 101;
+const ID_REFRESH: i32 = 102;
+const ID_NETWORK: i32 = 103;
+const ID_DNS: i32 = 104;
+const ID_CUSTOM: i32 = 105;
+const ID_EDIT1: i32 = 107;
+const ID_EDIT2: i32 = 108;
+const ID_TEST1: i32 = 109;
+const ID_TEST2: i32 = 110;
+const ID_APPLY: i32 = 111;
+const ID_FASTEST: i32 = 112;
+const ID_CLEAR: i32 = 113;
+const ID_SETTINGS: i32 = 114;
 
-#[derive(Debug, Clone)]
-pub enum Message {
-    AdaptersLoaded(Result<Vec<Adapter>, String>),
-    RefreshAdapters,
-    AdapterSelected(Adapter),
-    ProviderSelected(DnsPreset),
-    ToggleCustom(bool),
-    ToggleIpv6(bool),
-    PrimaryChanged(String),
-    SecondaryChanged(String),
-    ApplyDns,
-    RestoreAutomatic,
-    TestDns,
-    TestFastest,
-    ApplyFinished(Result<(), String>),
-    ProbeFinished(ProbeResult),
-    FastestFinished(ProbeResult),
+const WM_ADAPTERS: u32 = WM_APP + 1;
+const WM_DONE: u32 = WM_APP + 2;
+const WM_FASTEST: u32 = WM_APP + 3;
+const WM_PROBE: u32 = WM_APP + 4;
+pub const WM_ENTRIES_CHANGED: u32 = WM_APP + 10;
+
+const CLIENT_W: i32 = 410;
+const CLIENT_H: i32 = 168;
+
+#[derive(Clone, Copy)]
+struct Handles {
+    label1: HWND,
+    adapter: HWND,
+    refresh: HWND,
+    network: HWND,
+    label2: HWND,
+    dns: HWND,
+    custom: HWND,
+    edit1: HWND,
+    edit2: HWND,
+    test1: HWND,
+    test2: HWND,
+    apply: HWND,
+    fastest: HWND,
+    clear: HWND,
+    settings: HWND,
+    status: HWND,
 }
 
-pub struct App {
-    adapters: Vec<Adapter>,
-    selected_adapter: Option<String>,
-    selected_provider: DnsPreset,
-    custom_enabled: bool,
-    ipv6_enabled: bool,
-    primary_dns: String,
-    secondary_dns: String,
-    applying: bool,
-    testing: bool,
-    refreshing: bool,
-    notice: Option<(String, bool)>,
-    measurement: Option<String>,
+thread_local! {
+    static HANDLES: Cell<Option<Handles>> = const { Cell::new(None) };
+    static ADAPTERS: RefCell<Vec<Adapter>> = const { RefCell::new(Vec::new()) };
+    pub static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    static FONT: Cell<usize> = const { Cell::new(0) };
+    static ICON: Cell<usize> = const { Cell::new(0) };
+    static KEEP_STATUS: Cell<bool> = const { Cell::new(false) };
 }
 
-impl App {
-    pub fn new() -> (Self, Task<Message>) {
-        let app = Self {
-            adapters: Vec::new(),
-            selected_adapter: None,
-            selected_provider: PRESETS[0],
-            custom_enabled: false,
-            ipv6_enabled: true,
-            primary_dns: String::new(),
-            secondary_dns: String::new(),
-            applying: false,
-            testing: false,
-            refreshing: true,
-            notice: None,
-            measurement: None,
+fn handles() -> Handles {
+    HANDLES.with(|cell| cell.get().expect("控件尚未创建"))
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn set_text(hwnd: HWND, text: &str) {
+    let buffer = wide(text);
+    // 安全性：buffer 以 NUL 结尾且在调用期间有效。
+    unsafe { SetWindowTextW(hwnd, buffer.as_ptr()) };
+}
+
+pub fn get_text(hwnd: HWND) -> String {
+    // 安全性：先查询长度，再读取到足够大的缓冲区。
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0_u16; length as usize + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), length + 1);
+        String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
+    }
+}
+
+pub fn send(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 安全性：仅向本进程创建的控件发送标准消息。
+    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
+}
+
+fn add_item(combo: HWND, text: &str) {
+    let buffer = wide(text);
+    send(combo, CB_ADDSTRING, 0, buffer.as_ptr() as LPARAM);
+}
+
+fn is_checked(hwnd: HWND) -> bool {
+    send(hwnd, BM_GETCHECK, 0, 0) == 1
+}
+
+fn set_status(text: &str) {
+    set_text(handles().status, text);
+}
+
+fn post_boxed<T>(hwnd: usize, message: u32, wparam: WPARAM, value: T) {
+    let pointer = Box::into_raw(Box::new(value)) as LPARAM;
+    // 安全性：窗口句柄来自主窗口；若投递失败则立即回收内存。
+    if unsafe { PostMessageW(hwnd as HWND, message, wparam, pointer) } == 0 {
+        // 安全性：pointer 刚由 Box::into_raw 生成且未被消费。
+        drop(unsafe { Box::from_raw(pointer as *mut T) });
+    }
+}
+
+fn take_boxed<T>(lparam: LPARAM) -> T {
+    // 安全性：lparam 来自 post_boxed 中的 Box::into_raw，且每条消息只消费一次。
+    *unsafe { Box::from_raw(lparam as *mut T) }
+}
+
+/// 创建一个标准子控件。
+pub unsafe fn control(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    ex_style: u32,
+    id: i32,
+) -> HWND {
+    let text = wide(text);
+    // 安全性：参数均有效，控件由父窗口持有。
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            class,
+            text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            id as usize as _,
+            GetModuleHandleW(null()),
+            null(),
+        )
+    }
+}
+
+/// 当前界面字体（供设置窗口复用）。
+pub fn current_font() -> usize {
+    FONT.with(Cell::get)
+}
+
+pub fn run() {
+    ENTRIES.with(|cell| *cell.borrow_mut() = store::load());
+    // 安全性：标准 Win32 窗口创建与消息循环，所有指针在调用期间有效。
+    unsafe {
+        let init = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES,
         };
-        let task = Task::perform(async { platform::list_adapters() }, Message::AdaptersLoaded);
-        (app, task)
-    }
+        InitCommonControlsEx(&raw const init);
 
-    pub fn theme(_app: &Self) -> Theme {
-        Theme::Light
-    }
+        let instance = GetModuleHandleW(null());
+        let class_name = w!("DnsJumperWindow");
+        let class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1 as PCWSTR),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as _,
+            lpszMenuName: null(),
+            lpszClassName: class_name,
+        };
+        RegisterClassW(&raw const class);
 
-    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let dpi = GetDpiForSystem();
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: CLIENT_W * dpi as i32 / 96,
+            bottom: CLIENT_H * dpi as i32 / 96,
+        };
+        AdjustWindowRectExForDpi(&raw mut rect, style, 0, 0, dpi);
+
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let mut work: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
+        let x = work.left + (work.right - work.left - width) / 2;
+        let y = work.top + (work.bottom - work.top - height) / 2;
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name,
+            w!("DNS Jumper"),
+            style,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&raw mut message, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(settings::dialog_for(hwnd, &message), &raw const message) == 0 {
+                TranslateMessage(&raw const message);
+                DispatchMessageW(&raw const message);
+            }
+        }
+    }
+}
+
+unsafe fn create_controls(hwnd: HWND) {
+    const TAB: u32 = WS_TABSTOP;
+    const COMBO: u32 = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | TAB;
+    const PUSH: u32 = BS_PUSHBUTTON as u32 | TAB;
+    const EDIT: u32 = ES_AUTOHSCROLL as u32 | TAB;
+
+    // 安全性：以下均为标准系统控件创建。
+    let handles = unsafe {
+        Handles {
+            label1: control(hwnd, w!("STATIC"), "选择网络适配器", 0, 0, 0),
+            adapter: control(hwnd, w!("COMBOBOX"), "", COMBO, 0, ID_ADAPTER),
+            refresh: control(hwnd, w!("BUTTON"), "刷新", PUSH, 0, ID_REFRESH),
+            network: control(hwnd, w!("BUTTON"), "网络", PUSH, 0, ID_NETWORK),
+            label2: control(hwnd, w!("STATIC"), "选择一个 DNS 服务器", 0, 0, 0),
+            dns: control(hwnd, w!("COMBOBOX"), "", COMBO, 0, ID_DNS),
+            custom: control(
+                hwnd,
+                w!("BUTTON"),
+                "自定义 DNS 服务器",
+                BS_AUTOCHECKBOX as u32 | TAB,
+                0,
+                ID_CUSTOM,
+            ),
+            edit1: control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, ID_EDIT1),
+            test1: control(hwnd, w!("BUTTON"), "测速", PUSH, 0, ID_TEST1),
+            edit2: control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, ID_EDIT2),
+            test2: control(hwnd, w!("BUTTON"), "测速", PUSH, 0, ID_TEST2),
+            apply: control(
+                hwnd,
+                w!("BUTTON"),
+                "应用 DNS",
+                BS_DEFPUSHBUTTON as u32 | TAB,
+                0,
+                ID_APPLY,
+            ),
+            fastest: control(hwnd, w!("BUTTON"), "最快 DNS", PUSH, 0, ID_FASTEST),
+            clear: control(hwnd, w!("BUTTON"), "清除 DNS", PUSH, 0, ID_CLEAR),
+            settings: control(hwnd, w!("BUTTON"), "DNS 列表…", PUSH, 0, ID_SETTINGS),
+            status: control(hwnd, w!("STATIC"), "", 0x4000, 0, 0),
+        }
+    };
+    HANDLES.with(|cell| cell.set(Some(handles)));
+
+    add_item(handles.adapter, "- 所有网络适配器");
+    send(handles.adapter, CB_SETCURSEL, 0, 0);
+    fill_dns_combo(0);
+
+    layout(hwnd);
+    sync_edits();
+    set_status("正在读取网络适配器…");
+    spawn_refresh(hwnd as usize);
+}
+
+fn fill_dns_combo(selected: usize) {
+    let combo = handles().dns;
+    send(combo, CB_RESETCONTENT, 0, 0);
+    ENTRIES.with(|cell| {
+        for (index, entry) in cell.borrow().iter().enumerate() {
+            add_item(combo, &format!("{}. {}", index + 1, entry.name));
+        }
+    });
+    send(combo, CB_SETCURSEL, selected, 0);
+}
+
+fn layout(hwnd: HWND) {
+    let handles = handles();
+    // 安全性：仅操作本进程窗口与 GDI 对象。
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let s = |value: i32| value * dpi / 96;
+        let place = |control: HWND, x: i32, y: i32, width: i32, height: i32| {
+            MoveWindow(control, s(x), s(y), s(width), s(height), 1);
+        };
+
+        place(handles.label1, 112, 8, 288, 16);
+        place(handles.adapter, 112, 24, 204, 200);
+        place(handles.refresh, 320, 23, 38, 24);
+        place(handles.network, 362, 23, 38, 24);
+        place(handles.label2, 112, 54, 288, 16);
+        place(handles.dns, 112, 70, 288, 240);
+        place(handles.custom, 112, 98, 288, 18);
+        place(handles.edit1, 112, 118, 102, 24);
+        place(handles.test1, 218, 118, 38, 24);
+        place(handles.edit2, 260, 118, 102, 24);
+        place(handles.test2, 366, 118, 34, 24);
+        place(handles.apply, 10, 58, 92, 24);
+        place(handles.fastest, 10, 85, 92, 24);
+        place(handles.clear, 10, 112, 92, 24);
+        place(handles.settings, 10, 139, 92, 24);
+        place(handles.status, 112, 148, 288, 16);
+
+        let font = CreateFontW(
+            -(9 * dpi / 72),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        let old = FONT.with(|cell| cell.replace(font as usize));
+        for control in [
+            handles.label1,
+            handles.adapter,
+            handles.refresh,
+            handles.network,
+            handles.label2,
+            handles.dns,
+            handles.custom,
+            handles.edit1,
+            handles.edit2,
+            handles.test1,
+            handles.test2,
+            handles.apply,
+            handles.fastest,
+            handles.clear,
+            handles.settings,
+            handles.status,
+        ] {
+            SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
+        }
+        if old != 0 {
+            DeleteObject(old as _);
+        }
+
+        let icon = ICON.with(|cell| cell.replace(0));
+        if icon != 0 {
+            DestroyIcon(icon as _);
+        }
+        let size = s(48);
+        let instance = GetModuleHandleW(null());
+        let icon = LoadImageW(
+            instance,
+            1 as PCWSTR,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        );
+        ICON.with(|cell| cell.set(icon as usize));
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+fn selected_entry() -> Option<Entry> {
+    let index = send(handles().dns, CB_GETCURSEL, 0, 0);
+    if index < 0 {
+        return None;
+    }
+    ENTRIES.with(|cell| cell.borrow().get(index as usize).cloned())
+}
+
+fn sync_edits() {
+    let handles = handles();
+    let custom = is_checked(handles.custom);
+    // 安全性：仅启用或禁用本进程控件。
+    unsafe {
+        EnableWindow(handles.edit1, i32::from(custom));
+        EnableWindow(handles.edit2, i32::from(custom));
+    }
+    if !custom {
+        let entry = selected_entry();
+        set_text(
+            handles.edit1,
+            entry.as_ref().map_or("", |e| e.dns1.as_str()),
+        );
+        set_text(
+            handles.edit2,
+            entry.as_ref().map_or("", |e| e.dns2.as_str()),
+        );
+    }
+    set_text(handles.test1, "测速");
+    set_text(handles.test2, "测速");
+}
+
+fn selected_adapters() -> Vec<Adapter> {
+    let index = send(handles().adapter, CB_GETCURSEL, 0, 0);
+    ADAPTERS.with(|cell| {
+        let adapters = cell.borrow();
+        if index <= 0 {
+            adapters.clone()
+        } else {
+            adapters
+                .get(index as usize - 1)
+                .cloned()
+                .into_iter()
+                .collect()
+        }
+    })
+}
+
+fn spawn_refresh(hwnd: usize) {
+    std::thread::spawn(move || post_boxed(hwnd, WM_ADAPTERS, 0, platform::list_adapters()));
+}
+
+fn current_servers() -> Result<Vec<IpAddr>, String> {
+    let handles = handles();
+    dns::parse_servers(&get_text(handles.edit1), &get_text(handles.edit2))
+}
+
+fn start_job(
+    hwnd: HWND,
+    message: &str,
+    job: impl FnOnce() -> Result<String, String> + Send + 'static,
+) {
+    if BUSY.with(Cell::get) {
+        return;
+    }
+    BUSY.with(|cell| cell.set(true));
+    set_status(message);
+    let hwnd = hwnd as usize;
+    std::thread::spawn(move || post_boxed(hwnd, WM_DONE, 0, job()));
+}
+
+fn show_adapter_dns() {
+    let index = send(handles().adapter, CB_GETCURSEL, 0, 0);
+    if index > 0
+        && let Some(adapter) = selected_adapters().first()
+    {
+        let mut all = adapter.ipv4_dns.clone();
+        all.extend(adapter.ipv6_dns.iter().cloned());
+        set_status(&if all.is_empty() {
+            "当前 DNS：自动获取".to_owned()
+        } else {
+            format!("当前 DNS：{}", all.join(" · "))
+        });
+    } else {
+        set_status("");
+    }
+}
+
+fn on_command(hwnd: HWND, id: i32, notify: u32) {
+    let handles = handles();
+    match id {
+        ID_ADAPTER if notify == CBN_SELCHANGE => show_adapter_dns(),
+        ID_DNS if notify == CBN_SELCHANGE => sync_edits(),
+        ID_CUSTOM => sync_edits(),
+        ID_REFRESH => {
+            set_status("正在刷新网络适配器…");
+            spawn_refresh(hwnd as usize);
+        }
+        ID_NETWORK => {
+            if let Err(error) = platform::open_network_connections() {
+                set_status(&error);
+            }
+        }
+        ID_SETTINGS => settings::open(hwnd),
+        ID_APPLY => {
+            let servers = match current_servers() {
+                Ok(servers) => servers,
+                Err(error) => return set_status(&error),
+            };
+            let adapters = selected_adapters();
+            if adapters.is_empty() {
+                return set_status("没有可用的网络适配器。");
+            }
+            start_job(hwnd, "正在应用 DNS…", move || {
+                let count = platform::set_dns(&adapters, &servers)?;
+                let _ = platform::flush_dns_cache();
+                Ok(format!("DNS 已应用到 {count} 个网络适配器。"))
+            });
+        }
+        ID_CLEAR => {
+            let adapters = selected_adapters();
+            if adapters.is_empty() {
+                return set_status("没有可用的网络适配器。");
+            }
+            start_job(hwnd, "正在清除 DNS…", move || {
+                let count = platform::use_dhcp(&adapters)?;
+                let _ = platform::flush_dns_cache();
+                Ok(format!("已将 {count} 个网络适配器恢复为自动获取。"))
+            });
+        }
+        ID_FASTEST => {
+            if BUSY.with(Cell::get) {
+                return;
+            }
+            BUSY.with(|cell| cell.set(true));
+            set_status("正在测试 DNS 列表，请稍候…");
+            let entries = ENTRIES.with(|cell| cell.borrow().clone());
+            let hwnd = hwnd as usize;
+            std::thread::spawn(move || {
+                post_boxed(hwnd, WM_FASTEST, 0, dns::probe_fastest(&entries));
+            });
+        }
+        ID_TEST1 | ID_TEST2 => {
+            let (edit, button, slot) = if id == ID_TEST1 {
+                (handles.edit1, handles.test1, 0)
+            } else {
+                (handles.edit2, handles.test2, 1)
+            };
+            let Ok(address) = get_text(edit).trim().parse::<IpAddr>() else {
+                return set_status("请先填写有效的 DNS 地址。");
+            };
+            set_text(button, "…");
+            let hwnd = hwnd as usize;
+            std::thread::spawn(move || post_boxed(hwnd, WM_PROBE, slot, dns::probe_one(address)));
+        }
+        _ => {}
+    }
+}
+
+/// 弹出结果提示框（成功 / 失败）。
+fn notify(hwnd: HWND, text: &str, error: bool) {
+    let text = wide(text);
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    // 安全性：以 NUL 结尾的宽字符串，在调用期间有效。
+    unsafe {
+        MessageBoxW(hwnd, text.as_ptr(), w!("DNS Jumper"), MB_OK | icon);
+    }
+}
+
+fn on_adapters(result: Result<Vec<Adapter>, String>) {
+    let handles = handles();
+    match result {
+        Ok(adapters) => {
+            let previous = {
+                let index = send(handles.adapter, CB_GETCURSEL, 0, 0);
+                ADAPTERS.with(|cell| {
+                    (index > 0)
+                        .then(|| cell.borrow().get(index as usize - 1).map(|a| a.id.clone()))
+                        .flatten()
+                })
+            };
+            send(handles.adapter, CB_RESETCONTENT, 0, 0);
+            add_item(handles.adapter, "- 所有网络适配器");
+            let mut selected = 0;
+            for (index, adapter) in adapters.iter().enumerate() {
+                add_item(handles.adapter, &adapter.name);
+                if previous.as_deref() == Some(adapter.id.as_str()) {
+                    selected = index + 1;
+                }
+            }
+            send(handles.adapter, CB_SETCURSEL, selected, 0);
+            let empty = adapters.is_empty();
+            ADAPTERS.with(|cell| *cell.borrow_mut() = adapters);
+            if empty {
+                set_status("未发现已连接的网络适配器。");
+            } else if !BUSY.with(Cell::get) && !KEEP_STATUS.with(|cell| cell.replace(false)) {
+                show_adapter_dns();
+            }
+        }
+        Err(error) => set_status(&error),
+    }
+}
+
+fn on_fastest(result: Option<(usize, u128)>) {
+    BUSY.with(|cell| cell.set(false));
+    let handles = handles();
+    let Some((index, latency)) = result else {
+        return set_status("没有 DNS 服务器响应，请检查网络连接。");
+    };
+    send(handles.dns, CB_SETCURSEL, index, 0);
+    send(handles.custom, BM_SETCHECK, 0, 0);
+    sync_edits();
+    let name = ENTRIES.with(|cell| {
+        cell.borrow()
+            .get(index)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default()
+    });
+    set_status(&format!(
+        "最快：{name}（{latency} 毫秒），点击“应用 DNS”生效。"
+    ));
+}
+
+fn on_entries_changed() {
+    let handles = handles();
+    let count = ENTRIES.with(|cell| cell.borrow().len());
+    let current = send(handles.dns, CB_GETCURSEL, 0, 0).max(0) as usize;
+    fill_dns_combo(current.min(count.saturating_sub(1)));
+    sync_edits();
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // 安全性：窗口过程由系统在 UI 线程调用，指针参数遵循对应消息约定。
+    unsafe {
         match message {
-            Message::AdaptersLoaded(result) => {
-                self.refreshing = false;
+            WM_CREATE => {
+                create_controls(hwnd);
+                0
+            }
+            WM_COMMAND => {
+                on_command(
+                    hwnd,
+                    (wparam & 0xffff) as i32,
+                    ((wparam >> 16) & 0xffff) as u32,
+                );
+                0
+            }
+            WM_ADAPTERS => {
+                on_adapters(take_boxed(lparam));
+                0
+            }
+            WM_DONE => {
+                BUSY.with(|cell| cell.set(false));
+                let result: Result<String, String> = take_boxed(lparam);
                 match result {
-                    Ok(adapters) => {
-                        let old_selection = self.selected_adapter.clone();
-                        self.adapters = adapters;
-                        self.selected_adapter = old_selection
-                            .filter(|id| self.adapters.iter().any(|adapter| &adapter.id == id))
-                            .or_else(|| self.adapters.first().map(|adapter| adapter.id.clone()));
-                        if self.adapters.is_empty() {
-                            self.notice = Some((
-                                "未发现已连接的网络适配器，请连接网络后刷新。".to_owned(),
-                                true,
-                            ));
-                        }
+                    Ok(text) => {
+                        set_status(&text);
+                        KEEP_STATUS.with(|cell| cell.set(true));
+                        spawn_refresh(hwnd as usize);
+                        notify(hwnd, &text, false);
                     }
-                    Err(error) => self.notice = Some((error, true)),
-                }
-                Task::none()
-            }
-            Message::RefreshAdapters => {
-                self.refreshing = true;
-                Task::perform(async { platform::list_adapters() }, Message::AdaptersLoaded)
-            }
-            Message::AdapterSelected(adapter) => {
-                self.selected_adapter = Some(adapter.id);
-                Task::none()
-            }
-            Message::ProviderSelected(provider) => {
-                self.selected_provider = provider;
-                self.custom_enabled = false;
-                Task::none()
-            }
-            Message::ToggleCustom(enabled) => {
-                self.custom_enabled = enabled;
-                Task::none()
-            }
-            Message::ToggleIpv6(enabled) => {
-                self.ipv6_enabled = enabled;
-                Task::none()
-            }
-            Message::PrimaryChanged(value) => {
-                self.primary_dns = value;
-                Task::none()
-            }
-            Message::SecondaryChanged(value) => {
-                self.secondary_dns = value;
-                Task::none()
-            }
-            Message::ApplyDns => self.apply_dns(),
-            Message::RestoreAutomatic => {
-                let Some(adapter) = self.current_adapter().cloned() else {
-                    self.notice = Some(("请先选择一个网络适配器。".to_owned(), true));
-                    return Task::none();
-                };
-                self.applying = true;
-                self.notice = None;
-                Task::perform(
-                    async move { platform::use_dhcp(&adapter) },
-                    Message::ApplyFinished,
-                )
-            }
-            Message::TestDns => {
-                let servers = match self.selected_servers() {
-                    Ok(servers) => servers,
                     Err(error) => {
-                        self.notice = Some((error, true));
-                        return Task::none();
+                        set_status(&error);
+                        notify(hwnd, &error, true);
                     }
-                };
-                self.testing = true;
-                self.measurement = Some("正在测试 DNS 响应…".to_owned());
-                Task::perform(
-                    async move { dns::probe_servers(&servers) },
-                    Message::ProbeFinished,
-                )
-            }
-            Message::TestFastest => {
-                let servers = PRESETS
-                    .iter()
-                    .flat_map(|preset| preset.addresses())
-                    .filter(|server| self.ipv6_enabled || server.is_ipv4())
-                    .collect::<Vec<_>>();
-                self.testing = true;
-                self.measurement = Some("正在测试全部 DNS 服务器…".to_owned());
-                Task::perform(
-                    async move { dns::probe_servers(&servers) },
-                    Message::FastestFinished,
-                )
-            }
-            Message::ApplyFinished(result) => {
-                self.applying = false;
-                match result {
-                    Ok(()) => {
-                        self.notice = Some(("DNS 设置已应用。".to_owned(), false));
-                        self.refreshing = true;
-                        return Task::perform(
-                            async { platform::list_adapters() },
-                            Message::AdaptersLoaded,
-                        );
-                    }
-                    Err(error) => self.notice = Some((error, true)),
                 }
-                Task::none()
+                0
             }
-            Message::ProbeFinished(result) => {
-                self.testing = false;
-                self.measurement = Some(result.message);
-                Task::none()
+            WM_FASTEST => {
+                on_fastest(take_boxed(lparam));
+                0
             }
-            Message::FastestFinished(result) => {
-                self.testing = false;
-                self.measurement = Some(result.message);
-                let Some(server) = result.fastest_server else {
-                    self.notice = Some(("没有 DNS 服务器响应，请检查网络连接。".to_owned(), true));
-                    return Task::none();
-                };
-                if let Some(provider) = PRESETS
-                    .iter()
-                    .find(|preset| preset.addresses().contains(&server))
-                {
-                    self.selected_provider = *provider;
-                    self.custom_enabled = false;
-                    self.notice =
-                        Some((format!("最快 DNS：{}（{}）", provider.name, server), false));
-                    return self.apply_dns();
-                }
-                Task::none()
-            }
-        }
-    }
-
-    pub fn view(&self) -> Element<'_, Message> {
-        let content = column![
-            self.header(),
-            self.adapter_section(),
-            self.provider_section(),
-            self.custom_section(),
-            self.action_section(),
-            self.footer()
-        ]
-        .spacing(8)
-        .padding([14, 16]);
-
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container_style(WINDOW, WINDOW, 0.0))
-            .into()
-    }
-
-    fn header(&self) -> Element<'_, Message> {
-        row![
-            container(text("DNS").size(17).color(Color::WHITE).font(iced::Font {
-                weight: iced::font::Weight::Bold,
-                ..iced::Font::DEFAULT
-            }))
-            .width(54)
-            .height(42)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(|_| container_style(BLUE, BLUE, 5.0)),
-            column![
-                text("DNS Jumper").size(22).color(TEXT),
-                text("Windows DNS 管理工具").size(12).color(MUTED)
-            ]
-            .spacing(3),
-            iced::widget::Space::new().width(Length::Fill),
-            button(if self.refreshing {
-                "正在刷新…"
-            } else {
-                "刷新网卡"
-            })
-            .on_press_maybe((!self.refreshing).then_some(Message::RefreshAdapters))
-            .padding([8, 11])
-            .style(quiet_button_style)
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn adapter_section(&self) -> Element<'_, Message> {
-        let selected = self.current_adapter();
-        let options = self.adapters.clone();
-        section(
-            "选择网络适配器",
-            column![
-                pick_list(options, selected.cloned(), |adapter| {
-                    Message::AdapterSelected(adapter)
-                })
-                .placeholder(if self.refreshing {
-                    "正在扫描网络适配器…"
+            WM_PROBE => {
+                let result: Option<u128> = take_boxed(lparam);
+                let handles = handles();
+                let button = if wparam == 0 {
+                    handles.test1
                 } else {
-                    "请选择网络适配器"
-                })
-                .width(Length::Fill)
-                .padding([9, 10]),
-                row![
-                    text("当前 DNS").size(11).color(MUTED),
-                    text(selected.map_or("—", |adapter| adapter.dns.as_str()))
-                        .size(12)
-                        .color(TEXT)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-            ]
-            .spacing(5),
-        )
-    }
-
-    fn provider_section(&self) -> Element<'_, Message> {
-        let preset = self.selected_provider;
-        let ipv4 = preset.ipv4.join("  ·  ");
-        let ipv6 = preset.ipv6.join("  ·  ");
-        section(
-            "选择 DNS 服务器",
-            column![
-                pick_list(PRESETS, Some(preset), Message::ProviderSelected)
-                    .placeholder("请选择 DNS 服务器")
-                    .width(Length::Fill)
-                    .padding([9, 10]),
-                row![
-                    text("IPv4").size(10).color(MUTED),
-                    text(ipv4).size(11).color(TEXT).font(iced::Font::MONOSPACE)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text("IPv6").size(10).color(MUTED),
-                    text(ipv6).size(11).color(TEXT).font(iced::Font::MONOSPACE)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-            ]
-            .spacing(5),
-        )
-    }
-
-    fn custom_section(&self) -> Element<'_, Message> {
-        section(
-            "自定义 DNS 服务器",
-            column![
-                row![
-                    checkbox(self.custom_enabled)
-                        .label("使用自定义 DNS")
-                        .on_toggle(Message::ToggleCustom),
-                    iced::widget::Space::new().width(Length::Fill),
-                    checkbox(self.ipv6_enabled)
-                        .label("同时设置 IPv6")
-                        .on_toggle(Message::ToggleIpv6)
-                ]
-                .align_y(Alignment::Center),
-                Row::new()
-                    .spacing(9)
-                    .push(
-                        text_input("首选 DNS", &self.primary_dns)
-                            .on_input_maybe(self.custom_enabled.then_some(Message::PrimaryChanged),)
-                            .padding([9, 10])
-                            .width(Length::Fill),
-                    )
-                    .push(
-                        text_input("备用 DNS（可选）", &self.secondary_dns)
-                            .on_input_maybe(
-                                self.custom_enabled.then_some(Message::SecondaryChanged),
-                            )
-                            .padding([9, 10])
-                            .width(Length::Fill),
-                    )
-            ]
-            .spacing(7),
-        )
-    }
-
-    fn action_section(&self) -> Element<'_, Message> {
-        let adapter_selected = self.current_adapter().is_some();
-        row![
-            button(if self.applying {
-                "正在应用…"
-            } else {
-                "应用 DNS"
-            })
-            .on_press_maybe((!self.applying && adapter_selected).then_some(Message::ApplyDns))
-            .padding([10, 16])
-            .style(primary_button_style),
-            button(if self.testing {
-                "正在测速…"
-            } else {
-                "测试解析时间"
-            })
-            .on_press_maybe((!self.testing).then_some(Message::TestDns))
-            .padding([10, 14])
-            .style(quiet_button_style),
-            button("最快 DNS")
-                .on_press_maybe((!self.testing && !self.applying).then_some(Message::TestFastest))
-                .padding([10, 14])
-                .style(quiet_button_style),
-            button("恢复自动获取")
-                .on_press_maybe(
-                    (!self.applying && adapter_selected).then_some(Message::RestoreAutomatic),
-                )
-                .padding([10, 14])
-                .style(quiet_button_style),
-            iced::widget::Space::new().width(Length::Fill),
-            text(self.measurement.as_deref().unwrap_or(""))
-                .size(11)
-                .color(MUTED)
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn footer(&self) -> Element<'_, Message> {
-        if let Some((message, is_error)) = &self.notice {
-            let color = if *is_error { ERROR } else { BLUE };
-            row![
-                text("●").size(10).color(color),
-                text(message).size(11).color(color)
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            text("DNS 设置需要管理员权限；程序启动时会显示 Windows UAC 提示。")
-                .size(10)
-                .color(MUTED)
-                .into()
-        }
-    }
-
-    fn apply_dns(&mut self) -> Task<Message> {
-        let Some(adapter) = self.current_adapter().cloned() else {
-            self.notice = Some(("请先选择一个网络适配器。".to_owned(), true));
-            return Task::none();
-        };
-        let servers = match self.selected_servers() {
-            Ok(servers) => servers,
-            Err(error) => {
-                self.notice = Some((error, true));
-                return Task::none();
+                    handles.test2
+                };
+                set_text(
+                    button,
+                    &result.map_or_else(|| "无响应".to_owned(), |ms| format!("{ms}ms")),
+                );
+                0
             }
-        };
-
-        self.applying = true;
-        self.notice = None;
-        Task::perform(
-            async move { platform::set_dns(&adapter, &servers) },
-            Message::ApplyFinished,
-        )
-    }
-
-    fn selected_servers(&self) -> Result<Vec<IpAddr>, String> {
-        let servers = if self.custom_enabled {
-            dns::parse_servers(&self.primary_dns, &self.secondary_dns)?
-        } else {
-            self.selected_provider.addresses()
-        };
-        let servers = servers
-            .into_iter()
-            .filter(|server| self.ipv6_enabled || server.is_ipv4())
-            .collect::<Vec<_>>();
-        if servers.is_empty() {
-            Err("当前只填写了 IPv6 地址，请勾选“同时设置 IPv6”。".to_owned())
-        } else {
-            Ok(servers)
+            WM_ENTRIES_CHANGED => {
+                on_entries_changed();
+                0
+            }
+            WM_DPICHANGED => {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                layout(hwnd);
+                0
+            }
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &raw mut paint);
+                let icon = ICON.with(Cell::get);
+                if icon != 0 {
+                    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                    let size = 48 * dpi / 96;
+                    DrawIconEx(
+                        hdc,
+                        32 * dpi / 96,
+                        6 * dpi / 96,
+                        icon as _,
+                        size,
+                        size,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+                EndPaint(hwnd, &raw const paint);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
-    }
-
-    fn current_adapter(&self) -> Option<&Adapter> {
-        self.adapters
-            .iter()
-            .find(|adapter| Some(&adapter.id) == self.selected_adapter.as_ref())
-    }
-}
-
-fn section<'a>(title: &'a str, content: Column<'a, Message>) -> Element<'a, Message> {
-    container(column![text(title).size(12).color(TEXT), content].spacing(5))
-        .width(Length::Fill)
-        .padding([8, 10])
-        .style(|_| container_style(PANEL, LINE, 5.0))
-        .into()
-}
-
-fn container_style(background: Color, border_color: Color, radius: f32) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(background)),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: radius.into(),
-        },
-        text_color: Some(TEXT),
-        ..container::Style::default()
-    }
-}
-
-fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let background = if status == button::Status::Hovered {
-        BLUE_HOVER
-    } else {
-        BLUE
-    };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: Color::WHITE,
-        border: Border {
-            color: background,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..button::Style::default()
-    }
-}
-
-fn quiet_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let background = if status == button::Status::Hovered {
-        Color::from_rgb(0.91, 0.93, 0.95)
-    } else {
-        PANEL
-    };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: TEXT,
-        border: Border {
-            color: LINE,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..button::Style::default()
     }
 }

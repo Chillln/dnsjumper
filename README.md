@@ -1,16 +1,15 @@
 # DNS Jumper
 
-DNS Jumper 是一款面向 Windows 的原生 Rust 桌面 DNS 管理工具，界面使用简体中文并采用紧凑表单布局。它使用 Iced 原生窗口与软件渲染器，不依赖 WebView 或 JavaScript 运行时。
+DNS Jumper 是一款面向 Windows 的轻量原生 Rust DNS 管理工具，界面参考经典 DNS Jumper：左侧操作按钮，右侧选择网卡与 DNS。直接使用 Win32 标准控件（仅依赖 `windows-sys`），无 GUI 框架、无 WebView，单文件体积极小。
 
 ## 功能
 
-- 枚举当前启用的网络适配器并显示系统正在使用的 DNS 地址。
-- 一键切换 Cloudflare、Google DNS、Quad9 与 AdGuard DNS。
-- 对 IPv4 和 IPv6 DNS 地址分别执行 UDP DNS 查询并比较响应时间。
-- 对全部预设并行测速，并自动选用响应最快的 DNS 服务。
-- 输入自定义 IPv4 或 IPv6 DNS 地址。
-- 将 DNS 恢复为 Windows 自动获取设置。
-- 通过 Windows 原生网络 API 修改 DNS，不调用 PowerShell 或 `netsh`。
+- 枚举已连接网卡，可选择单个网卡或“所有网络适配器”。
+- 内置常用 DNS；点击“DNS 列表…”可增加、修改、删除、排序，保存在 `%APPDATA%\DNSJumper\dns.txt`（IPv4 / IPv6 均可）。
+- “最快 DNS”并行测速全部预设并自动选中最快的一项。
+- 自定义 IPv4 / IPv6 DNS，并可分别检查两个地址的解析时间。
+- “清除 DNS”恢复自动获取，“刷新缓存”清空系统 DNS 解析缓存。
+- 通过 Windows 原生 API 修改 DNS，不调用 PowerShell 或 `netsh`。
 
 DNS 设置需要管理员权限。程序清单会在启动时请求 UAC 提权。Windows DNS 设置 API 要求 Windows 10 版本 2004（内部版本 19041）或更高版本。
 
@@ -25,7 +24,7 @@ cargo fmt --all -- --check
 cargo clippy --release -- -D warnings
 ```
 
-发布构建会启用薄 LTO、单代码生成单元和符号裁剪，以减少可执行文件体积。GUI 使用 Iced 的 tiny-skia 软件渲染器，避免引入 GPU 后端及其额外运行时。
+发布构建启用 LTO、`opt-level = "s"` 与符号裁剪以缩小体积。
 
 ## 目录
 
@@ -33,8 +32,8 @@ cargo clippy --release -- -D warnings
 .
 ├── .github/workflows/windows.yml   # Windows CI 与安装包发布
 ├── installer/dnsjumper.nsi         # NSIS 安装程序脚本
-├── resources/                      # Windows 程序清单和资源定义
-├── src/app.rs                      # Iced 桌面界面与交互状态
+├── resources/                      # 图标 (ico/png)、清单与资源定义
+├── src/app.rs                      # Win32 主窗口\n├── src/settings.rs                 # DNS 列表管理窗口\n├── src/store.rs                    # DNS 列表持久化
 ├── src/dns/                        # DNS 预设、校验和延迟探测
 ├── src/platform/windows.rs         # Windows 网卡枚举和 DNS 修改
 ├── src/main.rs                     # 程序入口

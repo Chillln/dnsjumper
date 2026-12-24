@@ -1,46 +1,37 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
-pub struct ProbeResult {
-    pub message: String,
-    pub fastest_server: Option<IpAddr>,
-}
+use super::Entry;
 
-pub fn probe_servers(servers: &[IpAddr]) -> ProbeResult {
-    if servers.is_empty() {
-        return ProbeResult {
-            message: "没有可测试的 DNS 地址。".to_owned(),
-            fastest_server: None,
-        };
-    }
+static QUERY_ID: AtomicU16 = AtomicU16::new(0x4a31);
 
-    let results = std::thread::scope(|scope| {
-        let workers: Vec<_> = servers
-            .iter()
-            .copied()
-            .map(|server| scope.spawn(move || probe_one(server).map(|elapsed| (server, elapsed))))
+/// 并行测试全部条目，返回 (最快条目序号, 毫秒)。
+pub fn probe_fastest(entries: &[Entry]) -> Option<(usize, u128)> {
+    let tasks: Vec<(usize, IpAddr)> = entries
+        .iter()
+        .enumerate()
+        .flat_map(|(index, entry)| entry.addresses().into_iter().map(move |addr| (index, addr)))
+        .collect();
+
+    let measurements: Vec<(usize, Option<u128>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = tasks
+            .into_iter()
+            .map(|(index, addr)| scope.spawn(move || (index, probe_one(addr))))
             .collect();
-
         workers
             .into_iter()
-            .filter_map(|worker| worker.join().ok().flatten())
-            .collect::<Vec<_>>()
+            .filter_map(|worker| worker.join().ok())
+            .collect()
     });
 
-    match results.iter().min_by_key(|(_, elapsed)| elapsed).copied() {
-        Some((server, fastest_ms)) => ProbeResult {
-            message: format!("最快响应：{fastest_ms} 毫秒"),
-            fastest_server: Some(server),
-        },
-        None => ProbeResult {
-            message: "DNS 服务器没有响应。".to_owned(),
-            fastest_server: None,
-        },
-    }
+    measurements
+        .into_iter()
+        .filter_map(|(index, elapsed)| elapsed.map(|ms| (index, ms)))
+        .min_by_key(|&(_, ms)| ms)
 }
 
-fn probe_one(server: IpAddr) -> Option<u128> {
+pub fn probe_one(server: IpAddr) -> Option<u128> {
     let bind_address = if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -55,7 +46,8 @@ fn probe_one(server: IpAddr) -> Option<u128> {
         .ok()?;
 
     let destination = SocketAddr::new(server, 53);
-    let request = dns_query("example.com");
+    let tx_id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
+    let request = dns_query("example.com", tx_id);
     let started = Instant::now();
     socket.send_to(&request, destination).ok()?;
 
@@ -69,12 +61,13 @@ fn probe_one(server: IpAddr) -> Option<u128> {
         return None;
     }
 
-    Some(started.elapsed().as_millis())
+    Some(started.elapsed().as_millis().max(1))
 }
 
-fn dns_query(domain: &str) -> Vec<u8> {
+fn dns_query(domain: &str, tx_id: u16) -> Vec<u8> {
+    let [hi, lo] = tx_id.to_be_bytes();
     let mut query = vec![
-        0x4a, 0x31, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        hi, lo, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
     for label in domain.split('.') {
         if let Ok(length) = u8::try_from(label.len()) {

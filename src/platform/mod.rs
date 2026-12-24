@@ -3,22 +3,17 @@ mod unsupported;
 #[cfg(windows)]
 mod windows;
 
-use std::fmt;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adapter {
     pub id: String,
     pub name: String,
-    pub dns: String,
-}
-
-impl fmt::Display for Adapter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.name)
-    }
+    pub ipv4_dns: Vec<String>,
+    pub ipv6_dns: Vec<String>,
 }
 
 #[cfg(not(windows))]
-pub use unsupported::{list_adapters, set_dns, use_dhcp};
+pub use unsupported::{
+    flush_dns_cache, list_adapters, open_network_connections, set_dns, use_dhcp,
+};
 #[cfg(windows)]
-pub use windows::{list_adapters, set_dns, use_dhcp};
+pub use windows::{flush_dns_cache, list_adapters, open_network_connections, set_dns, use_dhcp};

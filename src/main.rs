@@ -1,13 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod app;
 mod dns;
 mod platform;
+#[cfg(windows)]
+mod settings;
+mod store;
 
-fn main() -> iced::Result {
-    iced::application(app::App::new, app::App::update, app::App::view)
-        .title("DNS Jumper")
-        .theme(app::App::theme)
-        .window_size((760.0, 460.0))
-        .run()
+#[cfg(windows)]
+fn main() {
+    app::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("DNS Jumper 仅支持 Windows。");
 }

@@ -1,5 +1,5 @@
 mod presets;
 mod probe;
 
-pub use presets::{DnsPreset, PRESETS, parse_servers};
-pub use probe::{ProbeResult, probe_servers};
+pub use presets::{Entry, defaults, parse_servers};
+pub use probe::{probe_fastest, probe_one};

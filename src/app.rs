@@ -315,8 +315,7 @@ fn layout(hwnd: HWND) {
 
         place(handles.label1, 112, 8, 288, 16);
         place(handles.adapter, 112, 24, 204, 200);
-        place(handles.refresh, 320, 23, 38, 24);
-        place(handles.network, 362, 23, 38, 24);
+
         place(handles.label2, 112, 54, 288, 16);
         place(handles.dns, 112, 70, 288, 240);
         place(handles.custom, 112, 98, 288, 18);
@@ -370,6 +369,13 @@ fn layout(hwnd: HWND) {
         if old != 0 {
             DeleteObject(old as _);
         }
+
+        // 按钮高度与下拉框实际高度保持一致，并与其顶边对齐。
+        let mut combo_rect: RECT = std::mem::zeroed();
+        GetWindowRect(handles.adapter, &raw mut combo_rect);
+        let combo_height = combo_rect.bottom - combo_rect.top;
+        MoveWindow(handles.refresh, s(320), s(24), s(38), combo_height, 1);
+        MoveWindow(handles.network, s(362), s(24), s(38), combo_height, 1);
 
         let icon = ICON.with(|cell| cell.replace(0));
         if icon != 0 {

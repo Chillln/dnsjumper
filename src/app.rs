@@ -72,6 +72,27 @@ thread_local! {
     static FONT: Cell<usize> = const { Cell::new(0) };
     static ICON: Cell<usize> = const { Cell::new(0) };
     static KEEP_STATUS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_GEN: Cell<[u32; 2]> = const { Cell::new([0, 0]) };
+}
+
+fn bump_probe(slot: usize) -> u32 {
+    PROBE_GEN.with(|cell| {
+        let mut gens = cell.get();
+        gens[slot] = gens[slot].wrapping_add(1);
+        cell.set(gens);
+        gens[slot]
+    })
+}
+
+fn reset_probe(slot: usize) {
+    bump_probe(slot);
+    let handles = handles();
+    let button = if slot == 0 {
+        handles.test1
+    } else {
+        handles.test2
+    };
+    set_text(button, "测速");
 }
 
 fn handles() -> Handles {
@@ -423,8 +444,8 @@ fn sync_edits() {
             entry.as_ref().map_or("", |e| e.dns2.as_str()),
         );
     }
-    set_text(handles.test1, "测速");
-    set_text(handles.test2, "测速");
+    reset_probe(0);
+    reset_probe(1);
 }
 
 fn selected_adapters() -> Vec<Adapter> {
@@ -489,6 +510,8 @@ fn on_command(hwnd: HWND, id: i32, notify: u32) {
         ID_ADAPTER if notify == CBN_SELCHANGE => show_adapter_dns(),
         ID_DNS if notify == CBN_SELCHANGE => sync_edits(),
         ID_CUSTOM => sync_edits(),
+        ID_EDIT1 if notify == EN_CHANGE && is_checked(handles.custom) => reset_probe(0),
+        ID_EDIT2 if notify == EN_CHANGE && is_checked(handles.custom) => reset_probe(1),
         ID_REFRESH => {
             set_status("正在刷新网络适配器…");
             spawn_refresh(hwnd as usize);
@@ -546,9 +569,12 @@ fn on_command(hwnd: HWND, id: i32, notify: u32) {
             let Ok(address) = get_text(edit).trim().parse::<IpAddr>() else {
                 return set_status("请先填写有效的 DNS 地址。");
             };
+            let generation = bump_probe(slot);
             set_text(button, "…");
             let hwnd = hwnd as usize;
-            std::thread::spawn(move || post_boxed(hwnd, WM_PROBE, slot, dns::probe_one(address)));
+            std::thread::spawn(move || {
+                post_boxed(hwnd, WM_PROBE, slot, (generation, dns::probe_one(address)));
+            });
         }
         _ => {}
     }
@@ -611,6 +637,7 @@ fn on_fastest(result: Option<(usize, u128)>) {
     send(handles.dns, CB_SETCURSEL, index, 0);
     send(handles.custom, BM_SETCHECK, 0, 0);
     sync_edits();
+    set_text(handles.test1, &format!("{latency}ms"));
     let name = ENTRIES.with(|cell| {
         cell.borrow()
             .get(index)
@@ -677,17 +704,20 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_PROBE => {
-                let result: Option<u128> = take_boxed(lparam);
-                let handles = handles();
-                let button = if wparam == 0 {
-                    handles.test1
-                } else {
-                    handles.test2
-                };
-                set_text(
-                    button,
-                    &result.map_or_else(|| "无响应".to_owned(), |ms| format!("{ms}ms")),
-                );
+                let (generation, result): (u32, Option<u128>) = take_boxed(lparam);
+                let slot = wparam;
+                if slot < 2 && PROBE_GEN.with(|cell| cell.get()[slot]) == generation {
+                    let handles = handles();
+                    let button = if slot == 0 {
+                        handles.test1
+                    } else {
+                        handles.test2
+                    };
+                    set_text(
+                        button,
+                        &result.map_or_else(|| "无响应".to_owned(), |ms| format!("{ms}ms")),
+                    );
+                }
                 0
             }
             WM_ENTRIES_CHANGED => {

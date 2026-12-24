@@ -30,7 +30,7 @@ const ID_DOWN: i32 = 206;
 const ID_RESET: i32 = 207;
 
 const CLIENT_W: i32 = 380;
-const CLIENT_H: i32 = 324;
+const CLIENT_H: i32 = 304;
 
 const BUTTON_SPECS: [(i32, &str, i32, i32); 6] = [
     (ID_ADD, "添加", 8, 56),
@@ -53,7 +53,6 @@ struct Handles {
     dns1: HWND,
     dns2: HWND,
     buttons: [HWND; 6],
-    status: HWND,
 }
 
 thread_local! {
@@ -151,12 +150,6 @@ pub fn open(owner: HWND) {
     }
 }
 
-fn set_status(text: &str) {
-    if let Some(state) = state() {
-        set_text(state.status, text);
-    }
-}
-
 unsafe fn create_controls(hwnd: HWND, owner: HWND) {
     const TAB: u32 = WS_TABSTOP;
     const PUSH: u32 = BS_PUSHBUTTON as u32 | TAB;
@@ -182,7 +175,6 @@ unsafe fn create_controls(hwnd: HWND, owner: HWND) {
         let dns2 = control(hwnd, w!("EDIT"), "", EDIT, WS_EX_CLIENTEDGE, 0);
         let buttons =
             BUTTON_SPECS.map(|(id, text, _, _)| control(hwnd, w!("BUTTON"), text, PUSH, 0, id));
-        let status = control(hwnd, w!("STATIC"), "", 0x4000, 0, 0);
 
         send(
             list,
@@ -208,7 +200,6 @@ unsafe fn create_controls(hwnd: HWND, owner: HWND) {
             dns1,
             dns2,
             buttons,
-            status,
         }
     };
 
@@ -234,11 +225,10 @@ fn layout(hwnd: HWND) {
         for (button, (_, _, x, width)) in state.buttons.iter().zip(BUTTON_SPECS.iter()) {
             MoveWindow(*button, s(*x), s(272), s(*width), s(24), 1);
         }
-        MoveWindow(state.status, s(8), s(302), s(364), s(16), 1);
 
         let font = create_ui_font(dpi);
         let old = FONT.with(|cell| cell.replace(font));
-        let mut all = vec![state.list, state.name, state.dns1, state.dns2, state.status];
+        let mut all = vec![state.list, state.name, state.dns1, state.dns2];
         all.extend(state.labels);
         all.extend(state.buttons);
         for control in all {
@@ -348,9 +338,8 @@ fn commit(select: usize) {
     refill(select);
     // 安全性：向主窗口投递通知消息。
     unsafe { PostMessageW(state.owner, WM_ENTRIES_CHANGED, 0, 0) };
-    match saved {
-        Ok(()) => set_status("已保存。"),
-        Err(error) => set_status(&error),
+    if let Err(error) = saved {
+        message(&error);
     }
 }
 

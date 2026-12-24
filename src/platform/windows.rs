@@ -252,11 +252,8 @@ fn set_family_raw(interface: GUID, servers: &[String], ipv6: bool) -> u32 {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
         Flags: u64::from(DNS_SETTING_NAMESERVER)
             | if ipv6 { u64::from(DNS_SETTING_IPV6) } else { 0 },
-        NameServer: if servers.is_empty() {
-            null_mut()
-        } else {
-            wide.as_mut_ptr()
-        },
+        // 清空时传入空字符串（而非 NULL），否则 Windows 返回错误 87。
+        NameServer: wide.as_mut_ptr(),
         ..DNS_INTERFACE_SETTINGS::default()
     };
 

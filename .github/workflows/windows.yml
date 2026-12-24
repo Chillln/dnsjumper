@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Windows installer
+    name: Build Windows packages
     runs-on: windows-latest
     steps:
       - name: Check out source
@@ -33,8 +33,19 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --release -- -D warnings
 
+      - name: Run tests
+        run: cargo test --locked --release
+
       - name: Build release executable
         run: cargo build --locked --release
+
+      - name: Package portable edition
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $zip = "target/release/DNS-Jumper-$version-Portable.zip"
+          Remove-Item -Force -ErrorAction SilentlyContinue $zip
+          Compress-Archive -Path target/release/dnsjumper.exe -DestinationPath $zip -CompressionLevel Optimal
 
       - name: Build installer
         shell: pwsh
@@ -43,11 +54,13 @@ jobs:
           $output = "target/release/DNS-Jumper-$version-Setup.exe"
           makensis /NOCD "/DAPP_VERSION=$version" "/DOUTPUT_FILE=$output" installer/dnsjumper.nsi
 
-      - name: Upload installer artifact
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: dnsjumper-windows-installer
-          path: target/release/DNS-Jumper-*-Setup.exe
+          name: dnsjumper-windows
+          path: |
+            target/release/DNS-Jumper-*-Portable.zip
+            target/release/DNS-Jumper-*-Setup.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -57,5 +70,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $installer = Get-ChildItem target/release/DNS-Jumper-*-Setup.exe | Select-Object -First 1
-          gh release create $env:GITHUB_REF_NAME $installer.FullName --generate-notes
+          $assets = Get-ChildItem target/release/DNS-Jumper-*-Portable.zip, target/release/DNS-Jumper-*-Setup.exe
+          gh release create $env:GITHUB_REF_NAME @($assets.FullName) --generate-notes
